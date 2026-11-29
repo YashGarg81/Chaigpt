@@ -81,11 +81,23 @@ export function requestCurrentBrowserLocation(): Promise<UserLocation> {
   return new Promise((resolve, reject) => {
     navigator.geolocation.getCurrentPosition(
       (position) => {
-        const location = parseUserLocation({
-          latitude: position.coords.latitude,
-          longitude: position.coords.longitude,
-          capturedAt: position.timestamp,
-        });
+        const now = Date.now();
+        const rawTs = position.timestamp;
+        const capturedAt =
+          typeof rawTs === "number" &&
+          Number.isFinite(rawTs) &&
+          now - rawTs <= MAX_LOCATION_AGE_MS &&
+          now - rawTs >= -MAX_FUTURE_SKEW_MS
+            ? rawTs
+            : now;
+        const location = parseUserLocation(
+          {
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude,
+            capturedAt,
+          },
+          now
+        );
         if (!location) {
           reject(new Error("Your browser returned an invalid location. Try again or specify an area."));
           return;

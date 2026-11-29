@@ -72,7 +72,7 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
         },
     })
     const title =
-    conversations?.find((item) => item.id === conversationId)?.title ?? "Chat";
+        conversations?.find((item) => item.id === conversationId)?.title ?? "Chat";
     const [exportOpen, setExportOpen] = useState(false);
     const [shareOpen, setShareOpen] = useState(false);
     const [controlsOpen, setControlsOpen] = useState(false);
@@ -195,6 +195,11 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
                         .join("") ?? ""
                 }
                 onSend={async (text, attachmentIds, attachmentsMeta) => {
+                    if (status !== "ready" && status !== "error") {
+                        toast.info("Please wait for the current response to finish or stop it first.");
+                        return "A response is already in progress.";
+                    }
+
                     let currentLocation: UserLocation | undefined;
                     if (requestsCurrentLocation(text)) {
                         const locationRequest = requestCurrentBrowserLocation();
@@ -212,15 +217,22 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
                         ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
                         ...(currentLocation ? { currentLocation } : {}),
                     };
-                    void sendMessage(
-                        {
-                            text,
-                            ...(attachmentsMeta.length > 0
-                                ? { metadata: { attachments: attachmentsMeta } }
-                                : {}),
-                        },
-                        Object.keys(body).length > 0 ? { body } : undefined
-                    );
+                    try {
+                        await sendMessage(
+                            {
+                                text,
+                                ...(attachmentsMeta.length > 0
+                                    ? { metadata: { attachments: attachmentsMeta } }
+                                    : {}),
+                            },
+                            Object.keys(body).length > 0 ? { body } : undefined
+                        );
+                    } catch (err) {
+                        const message =
+                            err instanceof Error ? err.message : "Failed to send message.";
+                        toast.error(message);
+                        return message;
+                    }
                 }}
                 onStop={stop}
                 isSending={status !== "ready" && status !== "error"}

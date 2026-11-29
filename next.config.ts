@@ -3,6 +3,7 @@ import type { NextConfig } from "next";
 /** Next.js application configuration. */
 const nextConfig: NextConfig = {
   allowedDevOrigins: ["*.trycloudflare.com"],
+  transpilePackages: ['ai', '@ai-sdk/react'],
   experimental: {
     turbopackFileSystemCacheForDev: false,
   },

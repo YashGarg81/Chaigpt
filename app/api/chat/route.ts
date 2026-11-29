@@ -247,7 +247,8 @@ export async function POST(req: Request) {
 
     const baseSystemPrompt =
         contextResult?.systemPrompt ??
-        (conversation.systemPrompt ?? "You are ChaiGpt , a helpful assistant");
+        (conversation.systemPrompt ??
+            "You are ChaiGPT, a helpful, concise, and intent-focused assistant. Answer directly and accurately without unnecessary filler.");
     const systemPrompt = currentLocation
         ? `${baseSystemPrompt}\n\nThe user explicitly requested a nearby search and shared their current device location for this request. Use the nearby_places or search_places tool, which will use that location and fetch live results. Do not reveal the raw coordinates or use the location for unrelated requests.`
         : baseSystemPrompt;
@@ -280,7 +281,7 @@ export async function POST(req: Request) {
         model: getChatModel(effectiveModel),
         system: systemPrompt,
         messages: await convertToModelMessages(recentMessages),
-        maxOutputTokens: 2_048,
+        maxOutputTokens: 4_096,
         tools: getRegisteredChatTools({
             userId: user.id,
             conversationId: id,
