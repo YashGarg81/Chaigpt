@@ -42,26 +42,42 @@ export async function POST(req: Request) {
   }
 
   const storageKey = `audio/${user.id}/${crypto.randomUUID()}-${validation.sanitizedFilename}`;
-  await storage.putObject(storageKey, Buffer.from(bytes));
+  try {
+    await storage.putObject(storageKey, Buffer.from(bytes));
+  } catch {
+    return Response.json(
+      { error: "Failed to store audio file" },
+      { status: 500 }
+    );
+  }
 
-  const recording = await prisma.audioRecording.create({
-    data: {
-      userId: user.id,
-      storageKey,
-      originalFilename: validation.sanitizedFilename,
-      mimeType: file.type,
-      sizeBytes: bytes.length,
-      processingStatus: "UPLOADED",
-    },
-    select: {
-      id: true,
-      originalFilename: true,
-      mimeType: true,
-      sizeBytes: true,
-      processingStatus: true,
-      createdAt: true,
-    },
-  });
+  let recording;
+  try {
+    recording = await prisma.audioRecording.create({
+      data: {
+        userId: user.id,
+        storageKey,
+        originalFilename: validation.sanitizedFilename,
+        mimeType: file.type,
+        sizeBytes: bytes.length,
+        processingStatus: "UPLOADED",
+      },
+      select: {
+        id: true,
+        originalFilename: true,
+        mimeType: true,
+        sizeBytes: true,
+        processingStatus: true,
+        createdAt: true,
+      },
+    });
+  } catch {
+    await storage.deleteObject(storageKey).catch(() => {});
+    return Response.json(
+      { error: "Failed to create audio recording" },
+      { status: 500 }
+    );
+  }
 
   return Response.json(recording, { status: 201 });
 }

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
+  exceedsCombinedAttachmentLimit,
+  MAX_COMBINED_BYTES_PER_MESSAGE,
   sanitizeOriginalFilename,
   validateUploadedFile,
 } from "../features/attachments/utils/validation";
@@ -69,5 +71,20 @@ describe("Phase 3.4: Attachments, Validation & Extraction", () => {
     const key = createStorageKey("user_1", "conv_1", "pdf");
     expect(key.startsWith("user_1/conv_1/")).toBe(true);
     expect(key.endsWith(".pdf")).toBe(true);
+  });
+
+  it("rejects combined attachment sizes above 50 MB", () => {
+    expect(
+      exceedsCombinedAttachmentLimit([
+        MAX_COMBINED_BYTES_PER_MESSAGE - 1,
+        1,
+      ])
+    ).toBe(false);
+    expect(
+      exceedsCombinedAttachmentLimit([
+        MAX_COMBINED_BYTES_PER_MESSAGE,
+        1,
+      ])
+    ).toBe(true);
   });
 });

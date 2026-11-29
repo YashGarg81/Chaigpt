@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "verify:database": "bun scripts/verify-database-baseline.ts",
+    "verify:ola": "bun scripts/verify-ola-maps.ts",
+    "verify:storage": "bun scripts/verify-storage.ts"
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.15",
@@ -31,6 +34,7 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "date-fns": "^4.4.0",
+    "dotenv": "^18.0.10",
     "embla-carousel-react": "^8.6.0",
     "input-otp": "^1.4.2",
     "lucide-react": "^1.24.0",

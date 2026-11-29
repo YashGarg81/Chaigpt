@@ -50,6 +50,9 @@ const mockPrisma = {
       return mockDbUser;
     },
   },
+  externalApiUsage: {
+    upsert: async () => ({ id: "mock_external_api_usage" }),
+  },
   conversation: {
     create: async ({ data }: { data: { userId: string; title: string } }) => {
       if (simulateDbFailure) throw new Error("DB connection failed");
@@ -105,6 +108,19 @@ const mockPrisma = {
     },
   },
   message: {
+    findUnique: async ({
+      where,
+    }: {
+      where: { id: string };
+    }) => {
+      if (simulateDbFailure) throw new Error("DB connection failed");
+      const message = storedMessages.find((m) => m.id === where.id);
+      return message
+        ? {
+            conversationId: message.conversationId,
+          }
+        : null;
+    },
     findMany: async ({
       where,
     }: {
@@ -133,6 +149,33 @@ const mockPrisma = {
       }
       storedMessages[idx] = { ...storedMessages[idx], ...update };
       return storedMessages[idx];
+    },
+    create: async ({
+      data,
+    }: {
+      data: (typeof storedMessages)[number];
+    }) => {
+      if (simulateDbFailure) throw new Error("DB connection failed");
+      const created = { ...data, createdAt: new Date() };
+      storedMessages.push(created);
+      return created;
+    },
+    updateMany: async ({
+      where,
+      data,
+    }: {
+      where: { id: string; conversationId: string };
+      data: Partial<(typeof storedMessages)[number]>;
+    }) => {
+      if (simulateDbFailure) throw new Error("DB connection failed");
+      const idx = storedMessages.findIndex(
+        (m) =>
+          m.id === where.id &&
+          m.conversationId === where.conversationId
+      );
+      if (idx === -1) return { count: 0 };
+      storedMessages[idx] = { ...storedMessages[idx], ...data };
+      return { count: 1 };
     },
     deleteMany: async ({
       where,
@@ -288,6 +331,32 @@ describe("Phase 1: Foundation & Stability", () => {
     ]);
     const loaded = await loadChatMessages("conv_1");
     expect(loaded.map((m) => m.id)).toEqual(["m1", "m2"]);
+  });
+
+  it("Security: rejects an existing message ID from another conversation", async () => {
+    storedMessages.push({
+      id: "cross_conversation_message",
+      conversationId: "conv_other",
+      role: "USER",
+      status: "COMPLETE",
+      content: "Original",
+      parts: [{ type: "text", text: "Original" }],
+      createdAt: new Date(),
+    });
+
+    await expect(
+      saveChatMessages("conv_1", [
+        {
+          id: "cross_conversation_message",
+          role: "assistant",
+          parts: [{ type: "text", text: "Overwrite attempt" }],
+        },
+      ])
+    ).rejects.toThrow("Message does not belong to this conversation");
+
+    expect(
+      storedMessages.find((m) => m.id === "cross_conversation_message")?.content
+    ).toBe("Original");
   });
 
   it("8. Rename, pin, archive, and delete: updates and removes conversation cleanly", async () => {

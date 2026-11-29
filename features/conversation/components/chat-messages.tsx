@@ -46,9 +46,56 @@ function getMessageText(message: UIMessage) {
     .join("");
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isRouteCoordinate(value: unknown): value is [number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === "number" &&
+    Number.isFinite(value[0]) &&
+    value[0] >= -180 &&
+    value[0] <= 180 &&
+    typeof value[1] === "number" &&
+    Number.isFinite(value[1]) &&
+    value[1] >= -90 &&
+    value[1] <= 90
+  );
+}
+
+function readCoordinates(
+  longitude: unknown,
+  latitude: unknown
+): { longitude: number; latitude: number } | null {
+  if (
+    typeof longitude !== "number" ||
+    !Number.isFinite(longitude) ||
+    longitude < -180 ||
+    longitude > 180 ||
+    typeof latitude !== "number" ||
+    !Number.isFinite(latitude) ||
+    latitude < -90 ||
+    latitude > 90
+  ) {
+    return null;
+  }
+  return { longitude, latitude };
+}
+
 function renderOlaMapsToolCards(message: UIMessage) {
   if (message.role !== "assistant" || !Array.isArray(message.parts)) return null;
   const cards: React.ReactNode[] = [];
+  const hasDirectionsTool = message.parts.some((rawPart) => {
+    const part = rawPart as Record<string, unknown>;
+    const type = String(part?.type ?? "");
+    return (
+      type === "tool-get_directions" ||
+      (type === "dynamic-tool" && part.toolName === "get_directions")
+    );
+  });
+
   for (let i = 0; i < message.parts.length; i++) {
     const part = message.parts[i] as Record<string, unknown>;
     const type = String(part?.type ?? "");
@@ -58,15 +105,27 @@ function renderOlaMapsToolCards(message: UIMessage) {
         : type.startsWith("tool-")
           ? type.slice(5)
           : "";
-    if (!["get_directions", "search_places", "geocode_location", "get_distance_matrix"].includes(toolName)) {
+    if (!["get_directions", "search_places", "nearby_places", "geocode_location", "get_distance_matrix"].includes(toolName)) {
       continue;
     }
-    const output = part.output as Record<string, unknown> | undefined;
+    const output = isRecord(part.output) ? part.output : undefined;
     if (!output) continue;
+    if (typeof output.error === "string") continue;
+    const result = isRecord(output.data) ? output.data : output;
 
     if (toolName === "get_directions") {
-      const distKm = typeof output.distanceMeters === "number" ? (output.distanceMeters / 1000).toFixed(2) : null;
-      const durMin = typeof output.durationSeconds === "number" ? Math.round(output.durationSeconds / 60) : null;
+      const distKm = typeof result.distanceMeters === "number" ? (result.distanceMeters / 1000).toFixed(2) : null;
+      const durMin = typeof result.durationSeconds === "number" ? Math.round(result.durationSeconds / 60) : null;
+      const routeCoordinates = Array.isArray(result.routeCoordinates)
+        ? result.routeCoordinates.filter(isRouteCoordinate)
+        : [];
+      const hasFullRouteGeometry = result.geometryQuality === "full";
+      const steps = Array.isArray(result.steps)
+        ? result.steps.filter(isRecord).slice(0, 8)
+        : [];
+      const alternatives = Array.isArray(result.alternatives)
+        ? result.alternatives.filter(isRecord).slice(0, 3)
+        : [];
       const inp = part.input as Record<string, unknown> | undefined;
       const originLat = typeof inp?.originLat === "number" ? inp.originLat : null;
       const originLng = typeof inp?.originLng === "number" ? inp.originLng : null;
@@ -78,44 +137,146 @@ function renderOlaMapsToolCards(message: UIMessage) {
       const mapCenter: [number, number] | undefined =
         destLat !== null && destLng !== null ? [destLng, destLat] : undefined;
       cards.push(
-        <div key={`ola-${i}`} className="mb-3 rounded-lg border bg-card p-3 text-card-foreground">
-          <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
-            <span className="font-medium text-foreground">Ola Maps Route</span>
-            {distKm && durMin !== null ? <span>{distKm} km · {durMin} min</span> : null}
+        <div key={`ola-${i}`} className="mb-3 overflow-hidden rounded-lg border bg-card text-card-foreground">
+          <div className="flex items-center justify-between px-3 py-2 text-xs">
+            <span className="font-medium text-foreground">Route Details</span>
+            {distKm && durMin !== null ? (
+              <span className="text-muted-foreground">{distKm} km · {durMin} min</span>
+            ) : null}
           </div>
           <OlaMapsWebSdkComponent
-            heightClassName="h-52"
+            heightClassName="h-64"
             markers={mapMarkers}
             center={mapCenter}
+            routeCoordinates={routeCoordinates}
+            className="rounded-none border-x-0"
           />
+          <p className="px-3 pt-2 text-xs text-muted-foreground">
+            {hasFullRouteGeometry
+              ? "Road-following route geometry from Ola Maps."
+              : "Full route geometry is unavailable; this line connects maneuver points and is approximate."}
+          </p>
+          {steps.length > 0 && (
+            <div className="border-t px-3 py-3">
+              <div className="mb-2 text-xs font-medium">Directions</div>
+              <ol className="space-y-1.5">
+                {steps.map((step, stepIndex) => (
+                  <li key={stepIndex} className="flex gap-2 text-xs text-muted-foreground">
+                    <span className="mt-1 size-1.5 shrink-0 rounded-full bg-primary" />
+                    <span>
+                      {String(step.instruction || "Continue")}
+                      {typeof step.distanceMeters === "number" && step.distanceMeters > 0
+                        ? ` · ${step.distanceMeters >= 1000 ? `${(step.distanceMeters / 1000).toFixed(1)} km` : `${step.distanceMeters} m`}`
+                        : ""}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+          {alternatives.length > 0 && (
+            <div className="border-t px-3 py-3">
+              <div className="mb-2 text-xs font-medium">Suggested Routes</div>
+              <div className="space-y-1.5">
+                {alternatives.map((alternative, alternativeIndex) => {
+                  const distance =
+                    typeof alternative.distanceMeters === "number"
+                      ? `${(alternative.distanceMeters / 1000).toFixed(1)} km`
+                      : null;
+                  const duration =
+                    typeof alternative.durationSeconds === "number"
+                      ? `${Math.round(alternative.durationSeconds / 60)} min`
+                      : null;
+                  return (
+                    <div
+                      key={alternativeIndex}
+                      className="flex items-center justify-between rounded border px-2 py-1.5 text-xs"
+                    >
+                      <span>{String(alternative.summary || `Suggested Route ${alternativeIndex + 2}`)}</span>
+                      <span className="text-muted-foreground">
+                        {[distance, duration].filter(Boolean).join(" · ")}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       );
-    } else if (toolName === "search_places" || toolName === "geocode_location") {
-      const items = (output.places ?? output.results ?? []) as Array<Record<string, unknown>>;
-      if (items.length > 0) {
+    } else if (
+      toolName === "search_places" ||
+      toolName === "nearby_places" ||
+      toolName === "geocode_location"
+    ) {
+      const resultItems = Array.isArray(result.places)
+        ? result.places
+        : Array.isArray(result.results)
+          ? result.results
+          : [];
+      const items = resultItems.filter(isRecord);
+      if (
+        items.length === 0 &&
+        toolName === "geocode_location" &&
+        isRouteCoordinate([result.longitude, result.latitude])
+      ) {
+        items.push({
+          name: result.formattedAddress,
+          address: result.formattedAddress,
+          latitude: result.latitude,
+          longitude: result.longitude,
+        });
+      }
+      if (items.length > 0 || toolName === "nearby_places") {
+        const visibleItems = items.slice(0, toolName === "nearby_places" ? 10 : 4);
         const mapMarkers = items
-          .slice(0, 4)
-          .filter((p) => typeof p.latitude === "number" && typeof p.longitude === "number")
-          .map((p) => ({ lat: p.latitude as number, lng: p.longitude as number, label: String(p.name ?? "Location") }));
-        const firstWithCoords = items.find((p) => typeof p.latitude === "number" && typeof p.longitude === "number");
+          .slice(0, toolName === "nearby_places" ? 10 : 4)
+          .flatMap((place) => {
+            const coordinates = readCoordinates(place.longitude, place.latitude);
+            return coordinates
+              ? [{
+                  lat: coordinates.latitude,
+                  lng: coordinates.longitude,
+                  label: String(place.name ?? "Location"),
+                }]
+              : [];
+          });
+        const firstWithCoords = items
+          .map((place) => ({
+            place,
+            coordinates: readCoordinates(place.longitude, place.latitude),
+          }))
+          .find((entry) => entry.coordinates !== null);
         const mapCenter: [number, number] | undefined =
-          firstWithCoords ? [(firstWithCoords.longitude as number), (firstWithCoords.latitude as number)] : undefined;
+          firstWithCoords?.coordinates
+            ? [
+                firstWithCoords.coordinates.longitude,
+                firstWithCoords.coordinates.latitude,
+              ]
+            : undefined;
         cards.push(
           <div key={`ola-${i}`} className="mb-3 rounded-lg border bg-card p-3 text-xs text-card-foreground">
-            <div className="mb-1.5 font-medium text-foreground">Ola Maps Locations</div>
-            <ul className="mb-2 space-y-1 text-muted-foreground">
-              {items.slice(0, 4).map((p, idx) => (
-                <li key={idx}>
-                  <span className="font-medium text-foreground">{String(p.name ?? p.address ?? "Location")}</span>
-                  {p.address && p.name ? ` — ${String(p.address)}` : ""}
-                </li>
-              ))}
-            </ul>
-            {mapMarkers.length > 0 && (
+            <div className="mb-1.5 font-medium text-foreground">
+              {toolName === "nearby_places" ? "Nearby Places" : "Ola Maps Locations"}
+            </div>
+            {visibleItems.length > 0 ? (
+              <ul className="mb-2 space-y-1 text-muted-foreground">
+                {visibleItems.map((p, idx) => (
+                  <li key={idx}>
+                    <span className="font-medium text-foreground">{String(p.name ?? p.address ?? "Location")}</span>
+                    {p.address && p.name ? ` — ${String(p.address)}` : ""}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="mb-2 text-muted-foreground">No nearby places were found.</p>
+            )}
+            {mapMarkers.length > 0 && !hasDirectionsTool && (
               <OlaMapsWebSdkComponent
                 heightClassName="h-40"
                 markers={mapMarkers}
                 center={mapCenter}
+                zoom={mapMarkers.length === 1 ? 14 : 11}
               />
             )}
           </div>
@@ -215,7 +376,7 @@ export function ChatMessages({
 
   return (
     <Conversation>
-      <ConversationContent className="mx-auto w-full max-w-[880px] px-5 py-6 md:px-8 md:py-8">
+      <ConversationContent className="mx-auto w-full max-w-220 px-5 py-6 md:px-8 md:py-8">
         {messages.map((message, index) => {
           const text = getMessageText(message);
           const isLastAssistant = index === lastAssistantIndex;

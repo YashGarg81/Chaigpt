@@ -26,6 +26,7 @@ import {
   olaReverseGeocode,
   olaRouteOptimizer,
 } from "@/features/realtime/providers/ola-maps";
+import type { UserLocation } from "@/features/maps/utils/user-location";
 
 export const REGISTERED_TOOL_NAMES = [
   "web_search",
@@ -50,6 +51,7 @@ const MAX_CSV_BYTES = 2 * 1024 * 1024;
 export interface ToolExecutionContext {
   userId?: string;
   conversationId?: string;
+  currentLocation?: UserLocation;
 }
 
 export function rejectUnexpectedKeys(
@@ -204,7 +206,7 @@ export function getRegisteredChatTools(context?: ToolExecutionContext) {
     }),
     get_weather: tool({
       description:
-        "Get current weather and daily forecast for a latitude/longitude using Open-Meteo.",
+        "Get current weather plus hourly and daily forecasts for a latitude/longitude using Open-Meteo. If the user names a place, call geocode_weather_location first, ask for clarification when multiple results are returned, then use the selected result's coordinates and timezone. Distinguish precipitation probability (%) from precipitation amount (mm), and snowfall (cm); missing measurements are unavailable, not zero. Never guess coordinates, conditions, or measurements.",
       inputSchema: jsonSchema<{
         latitude: number;
         longitude: number;
@@ -236,6 +238,9 @@ export function getRegisteredChatTools(context?: ToolExecutionContext) {
         } catch (err) {
           return {
             error: err instanceof Error ? err.message : "Weather lookup failed",
+            doNotFabricate: true,
+            instruction:
+              "Do not invent weather conditions or forecasts. Explain that the weather lookup is temporarily unavailable.",
           };
         }
       },
@@ -395,7 +400,7 @@ export function getRegisteredChatTools(context?: ToolExecutionContext) {
     }),
     search_places: tool({
       description:
-        "Search for places, businesses, or landmarks using Ola Maps text search. For category searches (e.g. 'coffee shops', 'cafes', 'restaurants'), first geocode the area to get coordinates, then call search_places with the category name as query and provide latitude/longitude. For broad category + location queries prefer nearby_places with explicit coordinates.",
+        "Search for places, businesses, or landmarks using Ola Maps text search. For near-me requests, use the supplied current device location automatically and force a live search. For explicit areas, geocode the area first and provide its coordinates.",
       inputSchema: jsonSchema<{
         query: string;
         latitude?: number;
@@ -416,7 +421,16 @@ export function getRegisteredChatTools(context?: ToolExecutionContext) {
       execute: async (args) => {
         if (!context?.userId) return { error: "Unauthorized tool context" };
         try {
-          return await olaPlacesTextSearch(args, {
+          return await olaPlacesTextSearch({
+            ...args,
+            ...(context.currentLocation
+              ? {
+                  latitude: context.currentLocation.latitude,
+                  longitude: context.currentLocation.longitude,
+                  forceLive: true,
+                }
+              : {}),
+          }, {
             userId: context.userId,
             conversationId: context.conversationId,
             requestId: crypto.randomUUID(),
@@ -431,10 +445,10 @@ export function getRegisteredChatTools(context?: ToolExecutionContext) {
     }),
     nearby_places: tool({
       description:
-        "Find places by category near a specific location using Ola Maps Nearby Search. Use when the user asks for businesses of a type (cafes, restaurants, hotels, ATMs, pharmacies) near a location. Requires latitude and longitude — geocode the area first if only an address is given.",
+        "Find places near a location using Ola Maps Nearby Search. For near-me requests, use the supplied current device location automatically; do not ask for coordinates. For an explicit area, geocode it first. If neither a current device location nor explicit coordinates are available, ask the user to specify an area.",
       inputSchema: jsonSchema<{
-        latitude: number;
-        longitude: number;
+        latitude?: number;
+        longitude?: number;
         keyword?: string;
         types?: string;
         radiusMeters?: number;
@@ -449,12 +463,24 @@ export function getRegisteredChatTools(context?: ToolExecutionContext) {
           radiusMeters: { type: "number" },
           maxResults: { type: "number" },
         },
-        required: ["latitude", "longitude"],
       }),
       execute: async (args) => {
         if (!context?.userId) return { error: "Unauthorized tool context" };
+        const latitude = context.currentLocation?.latitude ?? args.latitude;
+        const longitude = context.currentLocation?.longitude ?? args.longitude;
+        if (latitude === undefined || longitude === undefined) {
+          return {
+            error: "A current location or explicit search area is required.",
+            doNotFabricate: true,
+          };
+        }
         try {
-          return await olaPlacesNearbySearch(args, {
+          return await olaPlacesNearbySearch({
+            ...args,
+            latitude,
+            longitude,
+            forceLive: Boolean(context.currentLocation),
+          }, {
             userId: context.userId,
             conversationId: context.conversationId,
             requestId: crypto.randomUUID(),

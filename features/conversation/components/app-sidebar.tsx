@@ -20,7 +20,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { UserButton } from "@clerk/nextjs";
+import { SignInButton, UserButton, useUser } from "@clerk/nextjs";
 import { useTheme } from "@/components/providers/theme-provider";
 
 import { Button } from "@/components/ui/button";
@@ -840,6 +840,7 @@ function ChatItem({
 /** Footer menu with theme toggle and Clerk user account button. */
 function SidebarFooterMenu() {
   const { resolvedTheme, setTheme } = useTheme();
+  const { isLoaded, isSignedIn } = useUser();
 
   return (
     <SidebarMenu>
@@ -874,13 +875,28 @@ function SidebarFooterMenu() {
       </SidebarMenuItem>
       <SidebarMenuItem>
         <div className="flex items-center gap-2 px-1 py-1.5">
-          <UserButton
-            appearance={{
-              elements: {
-                avatarBox: "size-8",
-              },
-            }}
-          />
+          {!isLoaded ? (
+            <Skeleton
+              aria-label="Loading account"
+              className="size-8 shrink-0 rounded-full"
+            />
+          ) : isSignedIn ? (
+            <UserButton
+              appearance={{
+                elements: {
+                  avatarBox: "size-8",
+                },
+              }}
+            />
+          ) : (
+            <SignInButton mode="modal">
+              <button
+                type="button"
+                className="size-8 shrink-0 rounded-full border bg-muted"
+                aria-label="Sign in"
+              />
+            </SignInButton>
+          )}
           <span className="truncate text-sm text-muted-foreground group-data-[collapsible=icon]:hidden">
             Account
           </span>

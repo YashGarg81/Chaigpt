@@ -5,6 +5,118 @@ import {
 } from "@/features/tools/utils/provider-policy";
 import { RealtimeProviderError, type RealtimeProviderRequest } from "./types";
 
+type ProviderJsonTransport = typeof safePinnedHttpsJson;
+let providerJsonTransport: ProviderJsonTransport = safePinnedHttpsJson;
+
+export function setRealtimeJsonTransportForTests(
+  transport: ProviderJsonTransport | null
+): void {
+  providerJsonTransport = transport ?? safePinnedHttpsJson;
+}
+
+export function classifyRealtimeProviderTransportError(
+  providerId: string,
+  error: unknown
+): RealtimeProviderError {
+  if (error instanceof RealtimeProviderError) return error;
+
+  const message = error instanceof Error ? error.message : "Provider request failed";
+  if (/commercial eligibility|provider activation.*disabled/i.test(message)) {
+    return new RealtimeProviderError(
+      "LICENSING_BLOCKED",
+      providerId,
+      message,
+      { transient: false }
+    );
+  }
+  const details =
+    error && typeof error === "object"
+      ? (error as {
+          httpStatus?: number;
+          status?: number;
+          retryAfter?: string | null;
+          code?: string;
+        })
+      : undefined;
+  const statusFromMessage = /^HTTP (\d{3})$/.exec(message)?.[1];
+  const httpStatus =
+    details?.httpStatus ??
+    details?.status ??
+    (statusFromMessage ? Number(statusFromMessage) : undefined);
+  if (httpStatus !== undefined) {
+    if (httpStatus === 429) {
+      return new RealtimeProviderError(
+        "RATE_LIMITED",
+        providerId,
+        "Provider rate limit reached",
+        { httpStatus, retryAfter: details?.retryAfter, transient: true }
+      );
+    }
+    if (httpStatus === 408) {
+      return new RealtimeProviderError("TIMEOUT", providerId, "Provider request timed out", {
+        httpStatus,
+        retryAfter: details?.retryAfter,
+        transient: true,
+      });
+    }
+    return new RealtimeProviderError(
+      "PROVIDER_UNAVAILABLE",
+      providerId,
+      `Provider returned HTTP ${httpStatus}`,
+      {
+        httpStatus,
+        retryAfter: details?.retryAfter,
+        transient: httpStatus >= 500,
+      }
+    );
+  }
+
+  if (/timeout|timed out/i.test(message)) {
+    return new RealtimeProviderError("TIMEOUT", providerId, "Provider request timed out", {
+      transient: true,
+    });
+  }
+
+  if (
+    error instanceof SyntaxError ||
+    /invalid content-type|response size limit exceeded/i.test(message)
+  ) {
+    return new RealtimeProviderError(
+      "INVALID_RESPONSE",
+      providerId,
+      "Provider returned an invalid JSON response",
+      { transient: false }
+    );
+  }
+
+  if (/aborted|unsafe url|not allowlisted|non-public ip/i.test(message)) {
+    return new RealtimeProviderError(
+      "PROVIDER_UNAVAILABLE",
+      providerId,
+      "Provider request could not be completed",
+      { transient: false }
+    );
+  }
+
+  const code = details?.code ?? "";
+  const transientNetworkCodes = new Set([
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "ECONNREFUSED",
+    "EAI_AGAIN",
+    "ENOTFOUND",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "EPIPE",
+  ]);
+  return new RealtimeProviderError(
+    "PROVIDER_UNAVAILABLE",
+    providerId,
+    "Provider request failed",
+    { transient: transientNetworkCodes.has(code) }
+  );
+}
+
 export interface SecureProviderGetOptions {
   policy: ProviderPolicy;
   operation: string;
@@ -33,29 +145,24 @@ export async function executeGuardedProviderGetJson<T>(
         operation,
         signal: ctx.signal,
       },
-      async (signal) =>
-        (await safePinnedHttpsJson({
-          url,
-          method: "GET",
-          headers,
-          allowedHostnames,
-          timeoutMs: policy.timeoutMs,
-          signal,
-        })) as T
+      async (signal) => {
+        try {
+          return (await providerJsonTransport({
+            url,
+            method: "GET",
+            headers,
+            allowedHostnames,
+            timeoutMs: policy.timeoutMs,
+            signal,
+          })) as T;
+        } catch (error) {
+          throw classifyRealtimeProviderTransportError(policy.providerId, error);
+        }
+      }
     );
   } catch (err) {
     if (err instanceof RealtimeProviderError) throw err;
-    const msg = err instanceof Error ? err.message : "Provider request failed";
-    if (msg.includes("timeout")) {
-      throw new RealtimeProviderError("TIMEOUT", policy.providerId, msg, { transient: true });
-    }
-    if (msg.includes("rate limit")) {
-      throw new RealtimeProviderError("RATE_LIMITED", policy.providerId, msg, { httpStatus: 429, transient: true });
-    }
-    if (msg.includes("Commercial eligibility") || msg.includes("disabled")) {
-      throw new RealtimeProviderError("LICENSING_BLOCKED", policy.providerId, msg, { transient: false });
-    }
-    throw new RealtimeProviderError("PROVIDER_UNAVAILABLE", policy.providerId, msg, { transient: true });
+    throw classifyRealtimeProviderTransportError(policy.providerId, err);
   }
 }
 
@@ -92,29 +199,24 @@ export async function executeGuardedProviderPostJson<T>(
         costUsd,
         signal: ctx.signal,
       },
-      async (signal) =>
-        (await safePinnedHttpsJson({
-          url,
-          method: "POST",
-          body,
-          headers,
-          allowedHostnames,
-          timeoutMs: policy.timeoutMs,
-          signal,
-        })) as T
+      async (signal) => {
+        try {
+          return (await providerJsonTransport({
+            url,
+            method: "POST",
+            body,
+            headers,
+            allowedHostnames,
+            timeoutMs: policy.timeoutMs,
+            signal,
+          })) as T;
+        } catch (error) {
+          throw classifyRealtimeProviderTransportError(policy.providerId, error);
+        }
+      }
     );
   } catch (err) {
     if (err instanceof RealtimeProviderError) throw err;
-    const msg = err instanceof Error ? err.message : "Provider request failed";
-    if (msg.includes("timeout")) {
-      throw new RealtimeProviderError("TIMEOUT", policy.providerId, msg, { transient: true });
-    }
-    if (msg.includes("rate limit")) {
-      throw new RealtimeProviderError("RATE_LIMITED", policy.providerId, msg, { httpStatus: 429, transient: true });
-    }
-    if (msg.includes("Commercial eligibility") || msg.includes("disabled")) {
-      throw new RealtimeProviderError("LICENSING_BLOCKED", policy.providerId, msg, { transient: false });
-    }
-    throw new RealtimeProviderError("PROVIDER_UNAVAILABLE", policy.providerId, msg, { transient: true });
+    throw classifyRealtimeProviderTransportError(policy.providerId, err);
   }
 }

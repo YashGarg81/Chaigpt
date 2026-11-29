@@ -29,6 +29,16 @@ export function isImageMime(mimeType: string): boolean {
   return mimeType === "image/png" || mimeType === "image/jpeg" || mimeType === "image/webp";
 }
 
+export function exceedsCombinedAttachmentLimit(
+  sizes: number[]
+): boolean {
+  const combinedSize = sizes.reduce(
+    (sum, size) => sum + (Number.isFinite(size) ? Math.max(0, Math.floor(size)) : 0),
+    0
+  );
+  return combinedSize > MAX_COMBINED_BYTES_PER_MESSAGE;
+}
+
 /** Sanitizes an uploaded filename, rejecting null bytes and path traversal. */
 export function sanitizeOriginalFilename(rawName: string): string {
   if (!rawName || rawName.includes("\0")) {

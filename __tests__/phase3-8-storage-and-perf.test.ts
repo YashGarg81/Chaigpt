@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import crypto from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { createStorageProvider, createStorageKey } from "@/lib/storage";
 import { retrieveRelevantHistory } from "@/features/context/utils/retrieval";
 import { calculateTokenBudget } from "@/features/context/utils/token-budget";
@@ -21,6 +24,26 @@ describe("Phase 3.8: Storage Hardening & Performance Benchmarks", () => {
   it("generates safe non-guessable storage keys", () => {
     const key = createStorageKey("user_1", "conv_1", "PDF");
     expect(key).toMatch(/^user_1\/conv_1\/[0-9a-f-]+\.pdf$/);
+  });
+
+  it("ignores missing local files but surfaces local storage deletion failures", async () => {
+    const previousBackend = process.env.STORAGE_BACKEND;
+    delete process.env.STORAGE_BACKEND;
+    const localStorage = createStorageProvider();
+    if (previousBackend !== undefined) {
+      process.env.STORAGE_BACKEND = previousBackend;
+    }
+
+    const key = `__storage-delete-test-${crypto.randomUUID()}`;
+    const target = path.join(process.cwd(), ".chai-storage", key);
+    try {
+      await localStorage.deleteObject(`${key}/missing`);
+      await mkdir(target, { recursive: true });
+      await writeFile(path.join(target, "child"), "test");
+      await expect(localStorage.deleteObject(key)).rejects.toThrow();
+    } finally {
+      await rm(target, { recursive: true, force: true });
+    }
   });
 
   it("benchmarks token budget, historical retrieval, and export generation", async () => {

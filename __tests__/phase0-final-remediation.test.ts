@@ -70,6 +70,7 @@ describe("Phase 0 Final Remediation: Distributed Controls, Guard, Usage & Tool R
   it("blocks production activation for Phase 0 / non-commercial / unverified providers", () => {
     expect(canActivateProviderInProduction(PROVIDER_POLICIES["open-meteo"]).allowed).toBe(false);
     expect(canActivateProviderInProduction(PROVIDER_POLICIES.tavily).allowed).toBe(false);
+    expect(canActivateProviderInProduction(PROVIDER_POLICIES.frankfurter).allowed).toBe(true);
     expect(
       canActivateProviderInProduction({
         ...PROVIDER_POLICIES.frankfurter,

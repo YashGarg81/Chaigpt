@@ -85,6 +85,7 @@ describe("Phase 1: Real-Time Contracts, Cache, Weather, Currency & Tool Registry
 
     // Cached hit returns normalized forecast with freshness: "cached"
     const key = buildRealtimeCacheKey("open-meteo", "forecast", "public", {
+      apiVersion: 2,
       lat: 28.6,
       lon: 77.2,
       timezone: "auto",
@@ -99,18 +100,21 @@ describe("Phase 1: Real-Time Contracts, Cache, Weather, Currency & Tool Registry
             longitude: 77.2,
             timezone: "Asia/Kolkata",
             current: {
-              time: "2026-11-27T12:00",
+              time: "2026-11-27T12:00:00+05:30",
               temperatureC: 24,
               feelsLikeC: 23,
               humidityPercent: 45,
               windSpeedKmh: 8,
               windDirectionDeg: 180,
               precipitationMm: 0,
+              snowfallCm: null,
+              cloudCoverPercent: null,
               weatherCode: 0,
             },
+            hourly: [],
             daily: [],
           },
-          cachedAt: "2026-11-27T12:00:00.000Z",
+          cachedAt: new Date().toISOString(),
           ttlSeconds: 600,
         }),
       ],
@@ -145,7 +149,7 @@ describe("Phase 1: Real-Time Contracts, Cache, Weather, Currency & Tool Registry
         { from: "USD", to: "INR", amount: -5 },
         { userId: "u1", requestId: "r2" }
       )
-    ).rejects.toThrow("Amount must be a positive number");
+    ).rejects.toThrow("Amount must be a non-negative finite number");
 
     await expect(
       getFrankfurterExchangeRate(
@@ -155,6 +159,7 @@ describe("Phase 1: Real-Time Contracts, Cache, Weather, Currency & Tool Registry
     ).rejects.toThrow("Date must be YYYY-MM-DD");
 
     const key = buildRealtimeCacheKey("frankfurter", "latest", "public", {
+      apiVersion: 2,
       from: "USD",
       to: "INR",
       datePath: "latest",
@@ -164,7 +169,7 @@ describe("Phase 1: Real-Time Contracts, Cache, Weather, Currency & Tool Registry
         key,
         JSON.stringify({
           value: { base: "USD", target: "INR", rate: 84.5, rateDate: "2026-11-26" },
-          cachedAt: "2026-11-27T10:00:00.000Z",
+          cachedAt: new Date().toISOString(),
           ttlSeconds: 3600,
         }),
       ],
@@ -182,7 +187,7 @@ describe("Phase 1: Real-Time Contracts, Cache, Weather, Currency & Tool Registry
       );
       expect(res.data.convertedAmount).toBe(845);
       expect(res.freshness).toBe("cached");
-      expect(res.warnings[0]).toContain("daily central-bank reference rates");
+      expect(res.warnings[0]).toContain("not live intraday FX trading prices");
     } finally {
       setRealtimeCacheRedisForTests(null);
     }

@@ -53,9 +53,14 @@ export async function DELETE(_req: Request, context: RouteContext) {
     return Response.json({ error: "Recording not found" }, { status: 404 });
   }
 
-  await storage
-    .deleteObject(existing.storageKey)
-    .catch(() => {});
+  try {
+    await storage.deleteObject(existing.storageKey);
+  } catch {
+    return Response.json(
+      { error: "Failed to delete audio file" },
+      { status: 502 }
+    );
+  }
 
   await prisma.audioRecording.delete({ where: { id: existing.id } });
   return Response.json({ id: existing.id, deleted: true });

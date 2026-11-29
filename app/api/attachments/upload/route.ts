@@ -91,29 +91,38 @@ export async function POST(req: Request) {
     }
   }
 
-  const attachment = await prisma.attachment.create({
-    data: {
-      ownerId: user.id,
-      conversationId: conversation.id,
-      originalName: validated.safeName,
-      storageKey,
-      mimeType: validated.mimeType,
-      sizeBytes: buffer.length,
-      fileExtension: validated.ext,
-      checksum,
-      processingStatus,
-      extractedText,
-      ...(extractionError ? { metadata: { extractionError } } : {}),
-    },
-    select: {
-      id: true,
-      originalName: true,
-      mimeType: true,
-      sizeBytes: true,
-      fileExtension: true,
-      processingStatus: true,
-    },
-  });
+  let attachment;
+  try {
+    attachment = await prisma.attachment.create({
+      data: {
+        ownerId: user.id,
+        conversationId: conversation.id,
+        originalName: validated.safeName,
+        storageKey,
+        mimeType: validated.mimeType,
+        sizeBytes: buffer.length,
+        fileExtension: validated.ext,
+        checksum,
+        processingStatus,
+        extractedText,
+        ...(extractionError ? { metadata: { extractionError } } : {}),
+      },
+      select: {
+        id: true,
+        originalName: true,
+        mimeType: true,
+        sizeBytes: true,
+        fileExtension: true,
+        processingStatus: true,
+      },
+    });
+  } catch {
+    await storage.deleteObject(storageKey);
+    return Response.json(
+      { error: "Failed to create attachment record" },
+      { status: 500 }
+    );
+  }
 
   if (processingStatus === "FAILED") {
     return Response.json(

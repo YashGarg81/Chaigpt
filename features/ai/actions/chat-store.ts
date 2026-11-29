@@ -140,23 +140,40 @@ export async function saveChatMessages(
       const content = getMessageText(message);
       const role = message.role === "assistant" ? "ASSISTANT" : "USER";
 
-      await tx.message.upsert({
+      const existing = await tx.message.findUnique({
         where: { id: message.id },
-        create: {
-          id: message.id,
-          conversationId,
-          branchId: conversation.activeBranchId,
-          role,
-          status: "COMPLETE",
-          content,
-          parts: message.parts as Prisma.InputJsonValue,
-        },
-        update: {
-          content,
-          parts: message.parts as Prisma.InputJsonValue,
-          status: "COMPLETE",
-        },
+        select: { conversationId: true },
       });
+
+      if (existing && existing.conversationId !== conversationId) {
+        throw new Error("Message does not belong to this conversation");
+      }
+
+      if (existing) {
+        const updated = await tx.message.updateMany({
+          where: { id: message.id, conversationId },
+          data: {
+            content,
+            parts: message.parts as Prisma.InputJsonValue,
+            status: "COMPLETE",
+          },
+        });
+        if (updated.count !== 1) {
+          throw new Error("Message does not belong to this conversation");
+        }
+      } else {
+        await tx.message.create({
+          data: {
+            id: message.id,
+            conversationId,
+            branchId: conversation.activeBranchId,
+            role,
+            status: "COMPLETE",
+            content,
+            parts: message.parts as Prisma.InputJsonValue,
+          },
+        });
+      }
     }
 
     await tx.conversation.update({

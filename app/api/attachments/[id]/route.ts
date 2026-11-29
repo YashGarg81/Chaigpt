@@ -53,12 +53,19 @@ export async function DELETE(_req: Request, context: RouteContext) {
     return Response.json({ error: "Attachment not found" }, { status: 404 });
   }
 
+  try {
+    await storage.deleteObject(attachment.storageKey);
+  } catch {
+    return Response.json(
+      { error: "Failed to delete file" },
+      { status: 502 }
+    );
+  }
+
   await prisma.attachment.update({
     where: { id: attachment.id },
     data: { deletedAt: new Date(), processingStatus: "DELETED" },
   });
-
-  await storage.deleteObject(attachment.storageKey);
 
   return Response.json({ id: attachment.id, deleted: true });
 }

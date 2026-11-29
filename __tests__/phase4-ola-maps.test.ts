@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ChatMessages } from "@/features/conversation/components/chat-messages";
 import {
   olaDirections,
   olaDistanceMatrix,
@@ -13,7 +16,17 @@ import {
   olaRouteOptimizer,
   olaSnapToRoad,
 } from "@/features/realtime/providers/ola-maps";
+import { setRealtimeJsonTransportForTests } from "@/features/realtime/http";
+import { setProviderPolicyRedisForTests } from "@/features/tools/utils/provider-policy";
 import { getRegisteredChatTools } from "@/features/tools/utils/tool-registry";
+import { prisma } from "@/lib/db";
+import {
+  InvalidMapsRequestBodyEncodingError,
+  MapsRequestBodyTooLargeError,
+  readMapsRequestBody,
+  validateMapsActionInput,
+} from "@/features/maps/utils/validation";
+import { RealtimeProviderError } from "@/features/realtime/types";
 
 describe("Phase 4-L: Ola Maps Exclusive Integration", () => {
   it("throws AUTH_CONFIG_ERROR when OLA_MAPS_API_KEY is missing", async () => {
@@ -56,6 +69,19 @@ describe("Phase 4-L: Ola Maps Exclusive Integration", () => {
       ).rejects.toMatchObject({ code: "INVALID_INPUT" });
 
       await expect(
+        olaDirections(
+          {
+            originLat: 12.9,
+            originLng: 77.5,
+            destLat: 12.8,
+            destLng: 77.6,
+            mode: "flying",
+          },
+          { userId: "u1", requestId: "ola_bad_mode" }
+        )
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+      await expect(
         olaElevation(-95, 77, { userId: "u1", requestId: "ola_7" })
       ).rejects.toMatchObject({ code: "INVALID_INPUT" });
 
@@ -74,10 +100,438 @@ describe("Phase 4-L: Ola Maps Exclusive Integration", () => {
     }
   });
 
+  it("decodes Ola road geometry, falls back to step endpoints, and rejects missing geometry", async () => {
+    const previousKey = process.env.OLA_MAPS_API_KEY;
+    const originalUpsert = prisma.externalApiUsage.upsert;
+    process.env.OLA_MAPS_API_KEY = "test_ola_key";
+    prisma.externalApiUsage.upsert = (async () => ({ id: "ola_mock_usage" })) as never;
+    setProviderPolicyRedisForTests({
+      eval: async () => 1,
+      zrem: async () => 1,
+      get: async () => null,
+      set: async () => "OK",
+      del: async () => 1,
+      incr: async () => 1,
+      pexpire: async () => 1,
+    } as never);
+
+    let response: unknown = {
+      routes: [
+        {
+          summary: "Mock route",
+          legs: [
+            {
+              distance: 1200,
+              duration: 180,
+              steps: [
+                {
+                  instructions: "Continue north",
+                  start_location: { lat: 28.6, lng: 77.2 },
+                  end_location: { lat: 28.61, lng: 77.21 },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    setRealtimeJsonTransportForTests(async () => response);
+
+    try {
+      const route = await olaDirections(
+        {
+          originLat: 28.6,
+          originLng: 77.2,
+          destLat: 28.61,
+          destLng: 77.21,
+        },
+        { userId: "ola_route_mock", requestId: "ola_route_mock" }
+      );
+      expect(route.data).toMatchObject({
+        distanceMeters: 1200,
+        durationSeconds: 180,
+        routeCoordinates: [
+          [77.2, 28.6],
+          [77.21, 28.61],
+        ],
+        geometryQuality: "approximate",
+        steps: [{ instruction: "Continue north" }],
+      });
+      expect(route.warnings[0]).toContain("approximate");
+
+      response = {
+        routes: [
+          {
+            overview_polyline: "_p~iF~ps|U_ulLnnqC_mqNvxq`@",
+            legs: [{ distance: 1200, duration: 180, steps: [] }],
+          },
+          {
+            summary: "Alternative road route",
+            overview_polyline: {
+              points: "_p~iF~ps|U_ulLnnqC_mqNvxq`@",
+            },
+            legs: [{ distance: 1400, duration: 210, steps: [] }],
+          },
+        ],
+      };
+      const fullRoute = await olaDirections(
+        {
+          originLat: 28.6,
+          originLng: 77.2,
+          destLat: 28.61,
+          destLng: 77.21,
+        },
+        { userId: "ola_route_mock", requestId: "ola_route_polyline" }
+      );
+      expect(fullRoute.data.routeCoordinates).toEqual([
+        [-120.2, 38.5],
+        [-120.95, 40.7],
+        [-126.453, 43.252],
+      ]);
+      expect(fullRoute.data.geometryQuality).toBe("full");
+      expect(fullRoute.data.alternatives[0]?.routeCoordinates).toEqual(
+        fullRoute.data.routeCoordinates
+      );
+      expect(fullRoute.warnings).toEqual([]);
+
+      response = {
+        routes: [
+          {
+            legs: [{ distance: 1200, duration: 180, steps: [] }],
+          },
+        ],
+      };
+      await expect(
+        olaDirections(
+          {
+            originLat: 28.6,
+            originLng: 77.2,
+            destLat: 28.61,
+            destLng: 77.21,
+          },
+          { userId: "ola_route_mock", requestId: "ola_route_no_geometry" }
+        )
+      ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    } finally {
+      setRealtimeJsonTransportForTests(null);
+      setProviderPolicyRedisForTests(null);
+      prisma.externalApiUsage.upsert = originalUpsert;
+      if (previousKey !== undefined) process.env.OLA_MAPS_API_KEY = previousKey;
+      else delete process.env.OLA_MAPS_API_KEY;
+    }
+  });
+
+  it("renders nested Ola direction tool data as a chat route card", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ChatMessages, {
+        messages: [
+          {
+            id: "assistant-route",
+            role: "assistant",
+            parts: [
+              {
+                type: "tool-geocode_location",
+                state: "output-available",
+                input: { address: "Meerut" },
+                output: {
+                  provider: "ola-maps",
+                  operation: "geocoding",
+                  data: {
+                    results: [
+                      {
+                        name: "Meerut, Uttar Pradesh, India",
+                        latitude: 28.98,
+                        longitude: 77.7,
+                      },
+                    ],
+                  },
+                },
+              },
+              {
+                type: "tool-geocode_location",
+                state: "output-available",
+                input: { address: "Connaught Place, Delhi" },
+                output: {
+                  provider: "ola-maps",
+                  operation: "geocoding",
+                  data: {
+                    results: [
+                      {
+                        name: "Connaught Place, Delhi",
+                        latitude: 28.63,
+                        longitude: 77.22,
+                      },
+                    ],
+                  },
+                },
+              },
+              {
+                type: "tool-get_directions",
+                state: "output-available",
+                input: {
+                  originLat: 28.6,
+                  originLng: 77.2,
+                  destLat: 28.61,
+                  destLng: 77.21,
+                },
+                output: {
+                  provider: "ola-maps",
+                  operation: "directions",
+                  data: {
+                    distanceMeters: 12_340,
+                    durationSeconds: 1800,
+                    geometryQuality: "full",
+                    routeCoordinates: [
+                      [77.2, 28.6],
+                      [77.21, 28.61],
+                    ],
+                    steps: [
+                      {
+                        instruction: "Continue north",
+                        distanceMeters: 1200,
+                      },
+                    ],
+                    alternatives: [],
+                  },
+                },
+              },
+            ],
+          },
+        ] as never,
+        status: "ready",
+      })
+    );
+
+    expect(html).toContain("Route Details");
+    expect(html).toContain("12.34 km");
+    expect(html).toContain("Continue north");
+    expect(html).toContain("Road-following route geometry from Ola Maps.");
+    expect(html).not.toContain("approximate.");
+    expect(html).toContain("Meerut, Uttar Pradesh, India");
+    expect((html.match(/Loading Ola Maps…/g) ?? [])).toHaveLength(1);
+  });
+
+  it("keeps a map for a standalone geocoding result", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ChatMessages, {
+        messages: [
+          {
+            id: "assistant-geocode",
+            role: "assistant",
+            parts: [
+              {
+                type: "tool-geocode_location",
+                state: "output-available",
+                input: { address: "Meerut" },
+                output: {
+                  provider: "ola-maps",
+                  operation: "geocoding",
+                  data: {
+                    results: [
+                      {
+                        name: "Meerut, Uttar Pradesh, India",
+                        latitude: 28.98,
+                        longitude: 77.7,
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        ] as never,
+        status: "ready",
+      })
+    );
+
+    expect(html).toContain("Ola Maps Locations");
+    expect((html.match(/Loading Ola Maps…/g) ?? [])).toHaveLength(1);
+  });
+
+  it("renders a live nearby-place tool result with one Ola Maps map", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ChatMessages, {
+        messages: [
+          {
+            id: "assistant-nearby",
+            role: "assistant",
+            parts: [
+              {
+                type: "tool-nearby_places",
+                state: "output-available",
+                input: { keyword: "coffee" },
+                output: {
+                  provider: "ola-maps",
+                  operation: "nearby_search",
+                  data: {
+                    places: [
+                      {
+                        placeId: "cafe_1",
+                        name: "Live Cafe",
+                        address: "Central Delhi",
+                        latitude: 28.614,
+                        longitude: 77.21,
+                      },
+                    ],
+                  },
+                  freshness: "live",
+                },
+              },
+            ],
+          },
+        ] as never,
+        status: "ready",
+      })
+    );
+
+    expect(html).toContain("Nearby Places");
+    expect(html).toContain("Live Cafe");
+    expect(html).toContain("Central Delhi");
+    expect((html.match(/Loading Ola Maps…/g) ?? [])).toHaveLength(1);
+  });
+
+  it("keeps the route map as the only map when nearby results share a response", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ChatMessages, {
+        messages: [
+          {
+            id: "assistant-route-and-nearby",
+            role: "assistant",
+            parts: [
+              {
+                type: "tool-get_directions",
+                state: "output-available",
+                input: {
+                  originLat: 28.6,
+                  originLng: 77.2,
+                  destLat: 28.61,
+                  destLng: 77.21,
+                },
+                output: {
+                  data: {
+                    distanceMeters: 1000,
+                    durationSeconds: 300,
+                    routeCoordinates: [
+                      [77.2, 28.6],
+                      [77.21, 28.61],
+                    ],
+                    geometryQuality: "full",
+                  },
+                },
+              },
+              {
+                type: "tool-nearby_places",
+                state: "output-available",
+                input: { keyword: "coffee" },
+                output: {
+                  data: {
+                    places: [
+                      {
+                        name: "Live Cafe",
+                        address: "Central Delhi",
+                        latitude: 28.614,
+                        longitude: 77.21,
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        ] as never,
+        status: "ready",
+      })
+    );
+
+    expect(html).toContain("Route Details");
+    expect(html).toContain("Nearby Places");
+    expect(html).toContain("Live Cafe");
+    expect((html.match(/Loading Ola Maps…/g) ?? [])).toHaveLength(1);
+  });
+
+  it("strictly validates maps API actions and coordinates", () => {
+    expect(
+      validateMapsActionInput({
+        action: "directions",
+        originLat: 0,
+        originLng: 0,
+        destLat: 28.6,
+        destLng: 77.2,
+      })
+    ).toEqual({
+      action: "directions",
+      originLat: 0,
+      originLng: 0,
+      destLat: 28.6,
+      destLng: 77.2,
+      mode: "driving",
+    });
+
+    expect(() =>
+      validateMapsActionInput({
+        action: "nearby",
+        latitude: "12.97",
+        longitude: 77.59,
+      })
+    ).toThrow(RealtimeProviderError);
+    expect(() =>
+      validateMapsActionInput({
+        action: "autocomplete",
+        query: "Delhi",
+        admin: true,
+      })
+    ).toThrow(RealtimeProviderError);
+    expect(() =>
+      validateMapsActionInput({
+        action: "directions",
+        originLat: 28.6,
+        originLng: 77.2,
+        destLat: 28.7,
+        destLng: 77.3,
+        mode: "flying",
+      })
+    ).toThrow(RealtimeProviderError);
+  });
+
+  it("reads maps request bodies with a strict byte limit and UTF-8 validation", async () => {
+    const body = await readMapsRequestBody(
+      new Request("http://localhost/api/maps", {
+        method: "POST",
+        body: JSON.stringify({ action: "geocode", query: "München" }),
+      }),
+      100
+    );
+    expect(JSON.parse(body)).toEqual({
+      action: "geocode",
+      query: "München",
+    });
+
+    await expect(
+      readMapsRequestBody(
+        new Request("http://localhost/api/maps", {
+          method: "POST",
+          body: "é",
+        }),
+        1
+      )
+    ).rejects.toBeInstanceOf(MapsRequestBodyTooLargeError);
+
+    await expect(
+      readMapsRequestBody(
+        new Request("http://localhost/api/maps", {
+          method: "POST",
+          body: new Uint8Array([0xc3]),
+        }),
+        10
+      )
+    ).rejects.toBeInstanceOf(InvalidMapsRequestBodyEncodingError);
+  });
+
   it("registers Ola Maps location tools in getRegisteredChatTools and enforces userId", async () => {
     const tools = getRegisteredChatTools();
     for (const name of [
       "search_places",
+      "nearby_places",
       "geocode_location",
       "reverse_geocode",
       "get_place_details",

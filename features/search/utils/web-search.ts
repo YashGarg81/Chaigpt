@@ -92,6 +92,16 @@ export interface SafeHttpsJsonOptions {
   requireJsonContentType?: boolean;
 }
 
+export class SafePinnedHttpStatusError extends Error {
+  constructor(
+    readonly httpStatus: number,
+    readonly retryAfter: string | null
+  ) {
+    super(`HTTP ${httpStatus}`);
+    this.name = "SafePinnedHttpStatusError";
+  }
+}
+
 /**
  * Performs an HTTPS GET or POST pinned to a single DNS-validated public IP address,
  * preventing DNS rebinding / TOCTOU, disabling automatic redirects, and enforcing
@@ -179,7 +189,13 @@ export async function safePinnedHttpsJson(options: SafeHttpsJsonOptions): Promis
       (res) => {
         if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
           res.resume();
-          reject(new Error(`HTTP ${res.statusCode ?? 0}`));
+          const retryAfter = res.headers["retry-after"];
+          reject(
+            new SafePinnedHttpStatusError(
+              res.statusCode ?? 0,
+              typeof retryAfter === "string" ? retryAfter : null
+            )
+          );
           return;
         }
         if (requireJsonContentType) {

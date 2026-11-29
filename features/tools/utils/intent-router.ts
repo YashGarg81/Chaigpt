@@ -27,7 +27,7 @@ export function detectRealtimeIntent(message: string): IntentDetectionResult {
 
   if (WEATHER_RE.test(text)) {
     categories.push("weather");
-    suggestedTools.push("get_weather");
+    suggestedTools.push("geocode_weather_location", "get_weather");
   }
   if (CURRENCY_RE.test(text)) {
     categories.push("currency");

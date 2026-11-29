@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { useEffect, useRef, useState } from "react";
+import type { OlaMaps, OlaMapsWeb } from "olamaps-web-sdk";
 
 export interface OlaMapMarker {
   lat: number;
@@ -19,26 +20,129 @@ export interface OlaMapsWebSdkProps {
   heightClassName?: string;
 }
 
+interface MapViewData {
+  center: [number, number];
+  zoom: number;
+  markers: OlaMapMarker[];
+  routeCoordinates: Array<[number, number]>;
+}
+
+const OLA_LITE_STYLE_URL =
+  "https://api.olamaps.io/tiles/vector/v1/styles/default-light-lite/style.json?key=0.4.0";
+
+function updateMapOverlays(
+  map: OlaMapsWeb.Map,
+  olaMaps: OlaMaps,
+  markers: OlaMapsWeb.Marker[],
+  viewData: MapViewData
+): void {
+  for (const marker of markers) marker.remove();
+  markers.length = 0;
+
+  for (const markerData of viewData.markers) {
+    const marker = olaMaps
+      .addMarker({ color: markerData.color ?? "#ef4444" })
+      .setLngLat([markerData.lng, markerData.lat]) as OlaMapsWeb.Marker;
+    if (markerData.label && olaMaps.addPopup) {
+      const popup = olaMaps
+        .addPopup({ offset: [0, -24] })
+        .setText(markerData.label) as OlaMapsWeb.Popup;
+      marker.setPopup(popup);
+    }
+    marker.addTo(map);
+    markers.push(marker);
+  }
+
+  const routeSource = map.getSource("ola-route") as
+    | OlaMapsWeb.GeoJSONSource
+    | undefined;
+  if (viewData.routeCoordinates.length >= 2) {
+    const route = {
+      type: "Feature" as const,
+      properties: {},
+      geometry: {
+        type: "LineString" as const,
+        coordinates: viewData.routeCoordinates,
+      },
+    };
+    if (routeSource) {
+      routeSource.setData(route);
+    } else {
+      map.addSource("ola-route", { type: "geojson", data: route });
+    }
+    if (!map.getLayer("ola-route-line")) {
+      map.addLayer({
+        id: "ola-route-line",
+        type: "line",
+        source: "ola-route",
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: { "line-color": "#3b82f6", "line-width": 4 },
+      });
+    }
+  } else {
+    if (map.getLayer("ola-route-line")) map.removeLayer("ola-route-line");
+    if (routeSource) map.removeSource("ola-route");
+  }
+
+  const allPoints: Array<[number, number]> = [
+    ...viewData.markers.map(
+      (marker) => [marker.lng, marker.lat] as [number, number]
+    ),
+    ...viewData.routeCoordinates,
+  ];
+  if (allPoints.length >= 2) {
+    let minLng = allPoints[0][0];
+    let maxLng = allPoints[0][0];
+    let minLat = allPoints[0][1];
+    let maxLat = allPoints[0][1];
+    for (const [lng, lat] of allPoints) {
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+    }
+    map.fitBounds(
+      [
+        [minLng, minLat],
+        [maxLng, maxLat],
+      ],
+      { padding: 48, maxZoom: 15 }
+    );
+  }
+}
+
 export function OlaMapsWebSdkComponent({
-  center = [77.5946, 12.9716],
-  zoom = 12,
+  center = [0, 0],
+  zoom = 2,
   markers = [],
   routeCoordinates = [],
   className = "",
   heightClassName = "h-72",
 }: OlaMapsWebSdkProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<unknown>(null);
+  const mapRef = useRef<OlaMapsWeb.Map | null>(null);
+  const olaMapsRef = useRef<OlaMaps | null>(null);
+  const markerRefs = useRef<OlaMapsWeb.Marker[]>([]);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const viewDataRef = useRef<MapViewData>({
+    center,
+    zoom,
+    markers,
+    routeCoordinates,
+  });
 
   const centerKey = `${center[0]},${center[1]}`;
   const markersKey = JSON.stringify(markers);
   const routeKey = JSON.stringify(routeCoordinates);
 
   useEffect(() => {
+    viewDataRef.current = { center, zoom, markers, routeCoordinates };
+  }, [center, zoom, markers, routeCoordinates]);
+
+  useEffect(() => {
     const apiKey = process.env.NEXT_PUBLIC_OLA_MAPS_WEB_API_KEY?.trim();
-    console.log('Ola Maps API Key:', apiKey);
     if (!apiKey) {
       queueMicrotask(() => {
         setStatus("error");
@@ -49,122 +153,41 @@ export function OlaMapsWebSdkComponent({
     if (!containerRef.current) return;
 
     let cancelled = false;
-    let instance: { remove?: () => void } | null = null;
+    let instance: OlaMapsWeb.Map | null = null;
 
-    // Async initialization function
     async function initMap() {
       try {
         const { OlaMaps } = await import("olamaps-web-sdk");
         if (cancelled || !containerRef.current) return;
 
         const olaMaps = new OlaMaps({ apiKey: apiKey! });
-        // Use a simple static style that includes a background layer and avoids external resources.
-        const minimalStyle = {
-          version: 8,
-          sources: {},
-          layers: [
-            {
-              id: 'background',
-              type: 'background',
-              paint: { 'background-color': '#fafafa' },
-            },
-          ],
-        };
-        const map = await olaMaps.init({
+        const map = (await olaMaps.init({
           container: containerRef.current,
-          // Pass the minimal style directly.
-          style: minimalStyle,
-          center,
-          zoom,
-        });
-        // Suppress missing image warnings that some internal Ola Maps layers may request.
-        if (map.on) {
-          map.on('styleimagemissing', (e: { id: string }) => {
-            console.warn('Missing style image:', e.id);
-          });
-        }
-
-        // Remove the offending 3d_model_data layer if present
-        if (map.on) {
-          map.on('load', () => {
-            const layerId = '3d_model_data';
-            if (map.getLayer && map.getLayer(layerId)) {
-              try {
-                map.removeLayer(layerId);
-                console.log(`Removed layer ${layerId} to avoid source‑layer error`);
-              } catch (e) {
-                console.warn(`Failed to remove layer ${layerId}:`, e);
-              }
-            }
-          });
+          style: OLA_LITE_STYLE_URL,
+          center: viewDataRef.current.center,
+          zoom: viewDataRef.current.zoom,
+        })) as OlaMapsWeb.Map;
+        if (cancelled) {
+          map.remove();
+          return;
         }
 
         instance = map;
         mapRef.current = map;
+        olaMapsRef.current = olaMaps;
 
         const attachOverlays = () => {
           if (cancelled) return;
-          // Markers
-          for (const mk of markers) {
-            const marker = olaMaps.addMarker({ color: mk.color ?? "#ef4444" }).setLngLat([mk.lng, mk.lat]);
-            if (mk.label && olaMaps.addPopup && marker.setPopup) {
-              const popup = olaMaps.addPopup({ offset: [0, -24] }).setText(mk.label);
-              marker.setPopup(popup);
-            }
-            marker.addTo(map);
-          }
-
-          // Route line
-          if (routeCoordinates.length >= 2 && map.addSource && map.addLayer) {
-            map.addSource("ola-route", {
-              type: "geojson",
-              data: {
-                type: "Feature",
-                properties: {},
-                geometry: { type: "LineString", coordinates: routeCoordinates },
-              },
-            });
-            map.addLayer({
-              id: "ola-route-line",
-              type: "line",
-              source: "ola-route",
-              layout: { "line-join": "round", "line-cap": "round" },
-              paint: { "line-color": "#3b82f6", "line-width": 4 },
-            });
-          }
-
-          // Fit bounds to all points
-          const allPts: Array<[number, number]> = [
-            ...markers.map((m) => [m.lng, m.lat] as [number, number]),
-            ...routeCoordinates,
-          ];
-          if (allPts.length >= 2 && map.fitBounds) {
-            let minLng = allPts[0][0];
-            let maxLng = allPts[0][0];
-            let minLat = allPts[0][1];
-            let maxLat = allPts[0][1];
-            for (const [lng, lat] of allPts) {
-              if (lng < minLng) minLng = lng;
-              if (lng > maxLng) maxLng = lng;
-              if (lat < minLat) minLat = lat;
-              if (lat > maxLat) maxLat = lat;
-            }
-            map.fitBounds(
-              [
-                [minLng, minLat],
-                [maxLng, maxLat],
-              ],
-              { padding: 48, maxZoom: 15 }
-            );
-          }
+          map.setCenter(viewDataRef.current.center);
+          map.setZoom(viewDataRef.current.zoom);
+          updateMapOverlays(map, olaMaps, markerRefs.current, viewDataRef.current);
           setStatus("ready");
         };
 
-        // Attach overlays after map load
-        if (map.on) {
-          map.on("load", attachOverlays);
-        } else {
+        if (map.loaded()) {
           attachOverlays();
+        } else {
+          map.once("load", attachOverlays);
         }
       } catch (err) {
         if (!cancelled) {
@@ -176,18 +199,30 @@ export function OlaMapsWebSdkComponent({
 
     void initMap();
 
-    // Cleanup on unmount
     return () => {
       cancelled = true;
-      try {
-        instance?.remove?.();
-      } catch {
-        // ignore cleanup errors
-      }
+      for (const marker of markerRefs.current) marker.remove();
+      markerRefs.current = [];
+      instance?.remove();
       mapRef.current = null;
+      olaMapsRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [centerKey, zoom, markersKey, routeKey]);
+  }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const olaMaps = olaMapsRef.current;
+    if (!map || !olaMaps || !map.loaded()) return;
+    map.setCenter(viewDataRef.current.center);
+    map.setZoom(viewDataRef.current.zoom);
+  }, [centerKey, zoom]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const olaMaps = olaMapsRef.current;
+    if (!map || !olaMaps || !map.loaded()) return;
+    updateMapOverlays(map, olaMaps, markerRefs.current, viewDataRef.current);
+  }, [markersKey, routeKey]);
 
   return (
     <div className={`relative w-full overflow-hidden rounded-lg border bg-zinc-950 ${heightClassName} ${className}`}>

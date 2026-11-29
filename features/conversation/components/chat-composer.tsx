@@ -17,9 +17,24 @@ import {
   InputGroupButton,
   InputGroupTextarea,
 } from "@/components/ui/input-group";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { VoiceConversationDialog } from "@/features/voice/components/voice-conversation-dialog";
+import {
+  getGeolocationErrorMessage,
+  getGeolocationPermissionState,
+  requestsCurrentLocation,
+  type LocationPermissionState,
+} from "@/features/maps/utils/user-location";
 
 export type PendingAttachment = {
   localId: string;
@@ -40,13 +55,20 @@ export type SentAttachmentMeta = {
   fileExtension: string;
 };
 
+type PendingLocationSubmission = {
+  content: string;
+  attachmentIds: string[];
+  attachmentsMeta: SentAttachmentMeta[];
+  clearComposer: boolean;
+};
+
 type ChatComposerProps = {
   conversationId?: string;
   onSend: (
     content: string,
     attachmentIds: string[],
     attachmentsMeta: SentAttachmentMeta[]
-  ) => Promise<void> | void;
+  ) => Promise<void | false | string> | void | false | string;
   onStop?: () => void;
   isSending?: boolean;
   lastAssistantText?: string;
@@ -78,6 +100,17 @@ export function ChatComposer({
   const [value, setValue] = React.useState("");
   const [attachments, setAttachments] = React.useState<PendingAttachment[]>([]);
   const [isDragging, setIsDragging] = React.useState(false);
+  const [isSubmitting, setIsSubmitting] = React.useState(false);
+  const [submitError, setSubmitError] = React.useState<string | null>(null);
+  const [locationConsentOpen, setLocationConsentOpen] = React.useState(false);
+  const [locationPermissionState, setLocationPermissionState] =
+    React.useState<LocationPermissionState>("unknown");
+  const [pendingLocationSubmission, setPendingLocationSubmission] =
+    React.useState<PendingLocationSubmission | null>(null);
+  const [isCheckingLocationPermission, setIsCheckingLocationPermission] =
+    React.useState(false);
+  const [locationPermissionCheckError, setLocationPermissionCheckError] =
+    React.useState<string | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const [voiceOpen, setVoiceOpen] = React.useState(false);
@@ -179,18 +212,114 @@ export function ChatComposer({
     fileExtension: a.name.split(".").pop()?.toLowerCase() || "bin",
   }));
 
+  async function submitMessage(
+    content: string,
+    attachmentIds: string[],
+    attachmentsMeta: SentAttachmentMeta[],
+    clearComposer: boolean
+  ) {
+    setIsSubmitting(true);
+    try {
+      const result = await onSend(content, attachmentIds, attachmentsMeta);
+      if (result !== false && typeof result !== "string" && clearComposer) {
+        setSubmitError(null);
+        setValue("");
+        setAttachments([]);
+      }
+      return result;
+    } finally {
+      setIsSubmitting(false);
+      textareaRef.current?.focus();
+    }
+  }
+
+  async function requestSend(
+    content: string,
+    attachmentIds: string[],
+    attachmentsMeta: SentAttachmentMeta[],
+    clearComposer: boolean
+  ) {
+    if (!requestsCurrentLocation(content)) {
+      return submitMessage(
+        content,
+        attachmentIds,
+        attachmentsMeta,
+        clearComposer
+      );
+    }
+
+    setIsCheckingLocationPermission(true);
+    setLocationPermissionCheckError(null);
+    try {
+      const permissionState = await getGeolocationPermissionState();
+      setLocationPermissionState(permissionState);
+      setPendingLocationSubmission({
+        content,
+        attachmentIds,
+        attachmentsMeta,
+        clearComposer,
+      });
+      setLocationConsentOpen(true);
+      return false;
+    } catch (error) {
+      return error instanceof Error
+        ? `Unable to check location permission: ${error.message}`
+        : "Unable to check location permission. Try again or specify an area.";
+    } finally {
+      setIsCheckingLocationPermission(false);
+    }
+  }
+
+  async function refreshLocationPermission() {
+    setIsCheckingLocationPermission(true);
+    setLocationPermissionCheckError(null);
+    try {
+      setLocationPermissionState(await getGeolocationPermissionState());
+    } catch (error) {
+      setLocationPermissionCheckError(
+        error instanceof Error
+          ? error.message
+          : "Unable to check location permission."
+      );
+    } finally {
+      setIsCheckingLocationPermission(false);
+    }
+  }
+
+  async function confirmLocationSubmission() {
+    const pending = pendingLocationSubmission;
+    if (!pending || isSubmitting) return;
+
+    setLocationConsentOpen(false);
+    setPendingLocationSubmission(null);
+    const result = await submitMessage(
+      pending.content,
+      pending.attachmentIds,
+      pending.attachmentsMeta,
+      pending.clearComposer
+    );
+    if (typeof result === "string") setSubmitError(result);
+  }
+
   /** Submits the current message when the form is submitted or Enter is pressed. */
   async function handleSubmit(event?: React.FormEvent) {
     event?.preventDefault();
     const content = value.trim();
-    if (!content || isSending || isUploading) return;
+    if (
+      !content ||
+      isSending ||
+      isUploading ||
+      isSubmitting ||
+      isCheckingLocationPermission ||
+      locationConsentOpen
+    ) {
+      return;
+    }
 
     const idsToSend = [...readyIds];
     const metaToSend = [...readyMeta];
-    setValue("");
-    setAttachments([]);
-    await onSend(content, idsToSend, metaToSend);
-    textareaRef.current?.focus();
+    const result = await requestSend(content, idsToSend, metaToSend, true);
+    if (typeof result === "string") setSubmitError(result);
   }
 
   /** Handles keyboard shortcuts — Enter to send, Shift+Enter for a new line. */
@@ -201,7 +330,13 @@ export function ChatComposer({
     }
   }
 
-  const canSend = value.trim().length > 0 && !isSending && !isUploading;
+  const canSend =
+    value.trim().length > 0 &&
+    !isSending &&
+    !isUploading &&
+    !isSubmitting &&
+    !isCheckingLocationPermission &&
+    !locationConsentOpen;
 
   return (
     <form
@@ -223,6 +358,14 @@ export function ChatComposer({
         className
       )}
     >
+      {submitError ? (
+        <p
+          role="alert"
+          className="mb-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+        >
+          {submitError}
+        </p>
+      ) : null}
       {attachments.length > 0 ? (
         <div className="mb-2 flex flex-wrap gap-2">
           {attachments.map((att) => (
@@ -316,7 +459,10 @@ export function ChatComposer({
           name="message"
           ref={textareaRef}
           value={value}
-          onChange={(event) => setValue(event.target.value)}
+          onChange={(event) => {
+            setValue(event.target.value);
+            setSubmitError(null);
+          }}
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
           aria-label="Message input"
@@ -367,13 +513,82 @@ export function ChatComposer({
       <VoiceConversationDialog
         open={voiceOpen}
         onOpenChange={setVoiceOpen}
-        onSendTranscript={(text) => {
-          onSend(text, [], []);
+        onSendTranscript={async (text) => {
+          const result = await requestSend(text, [], [], false);
+          if (typeof result === "string") setSubmitError(result);
         }}
         isStreaming={Boolean(isSending)}
         lastAssistantText={lastAssistantText}
         onStopGeneration={() => onStop?.()}
       />
+      <Dialog
+        open={locationConsentOpen}
+        onOpenChange={(open) => {
+          setLocationConsentOpen(open);
+          if (!open) {
+            setPendingLocationSubmission(null);
+            setLocationPermissionCheckError(null);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Allow location for this nearby search?</DialogTitle>
+            <DialogDescription>
+              ChaiGPT will request your current location to find the places in
+              this message. It is used for this search and is not saved as a
+              separate location.
+            </DialogDescription>
+          </DialogHeader>
+          {locationPermissionState === "denied" ? (
+            <p
+              role="alert"
+              className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+            >
+              {getGeolocationErrorMessage(1)} After changing the setting, choose
+              Check again.
+            </p>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              Choose Allow location to continue. If your browser permission is
+              set to Ask, it will show its own location prompt next.
+            </p>
+          )}
+          {locationPermissionCheckError ? (
+            <p role="alert" className="text-sm text-destructive">
+              {locationPermissionCheckError}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setLocationConsentOpen(false)}
+            >
+              Cancel
+            </Button>
+            {locationPermissionState === "denied" ? (
+              <Button
+                type="button"
+                onClick={() => void refreshLocationPermission()}
+                disabled={isCheckingLocationPermission}
+              >
+                {isCheckingLocationPermission
+                  ? "Checking..."
+                  : "Check again"}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                onClick={() => void confirmLocationSubmission()}
+                disabled={isSubmitting}
+              >
+                Allow location
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </form>
   );
 }

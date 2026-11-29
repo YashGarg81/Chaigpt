@@ -1,5 +1,6 @@
 import { loadChatMessages, saveChatMessages } from "@/features/ai/actions/chat-store";
 import { getChatModel } from "@/features/ai/utils/model";
+import { resolveRedisLockState } from "@/features/ai/utils/chat-resilience";
 import { getRegisteredChatTools } from "@/features/tools/utils/tool-registry";
 import { generateConversationTitle } from "@/features/ai/utils/title";
 import { requireUser } from "@/features/auth/action/require-user";
@@ -16,6 +17,7 @@ import {
     type AttachmentContextInput,
 } from "@/features/context/services/context-assembler";
 import {
+    exceedsCombinedAttachmentLimit,
     isImageMime,
     MAX_FILES_PER_MESSAGE,
 } from "@/features/attachments/utils/validation";
@@ -25,6 +27,10 @@ import { redis } from "@/lib/redis";
 import { storage } from "@/lib/storage";
 import { auth } from "@clerk/nextjs/server";
 import { convertToModelMessages, createIdGenerator, createUIMessageStreamResponse, isTextUIPart, stepCountIs, streamText, toUIMessageStream, type UIMessage } from "ai";
+import {
+    parseUserLocation,
+    type UserLocation,
+} from "@/features/maps/utils/user-location";
 
 const MAX_MESSAGE_CHARS = 16_000;
 const MAX_HISTORY_MESSAGES = 100;
@@ -46,11 +52,23 @@ export async function POST(req: Request) {
         return new Response("Invalid JSON body", { status: 400 });
     }
 
-    const { message, id, attachmentIds } = (body ?? {}) as {
+    const requestBody =
+        body && typeof body === "object" && !Array.isArray(body)
+            ? (body as Record<string, unknown>)
+            : {};
+    const { message, id, attachmentIds } = requestBody as {
         message?: UIMessage;
         id?: unknown;
         attachmentIds?: unknown;
     };
+    let currentLocation: UserLocation | undefined;
+    if (requestBody.currentLocation !== undefined) {
+        const parsedLocation = parseUserLocation(requestBody.currentLocation);
+        if (!parsedLocation) {
+            return new Response("Current location is invalid or stale", { status: 400 });
+        }
+        currentLocation = parsedLocation;
+    }
 
     const validAttachmentIds = Array.isArray(attachmentIds)
         ? attachmentIds.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
@@ -145,6 +163,12 @@ export async function POST(req: Request) {
             return new Response("One or more attachments are invalid or not ready", { status: 400 });
         }
 
+        if (exceedsCombinedAttachmentLimit(
+            attachments.map((attachment) => attachment.sizeBytes)
+        )) {
+            return new Response("Combined attachment size exceeds 50 MB", { status: 413 });
+        }
+
         await prisma.attachment.updateMany({
             where: { id: { in: validAttachmentIds }, ownerId: user.id },
             data: { messageId: message.id },
@@ -186,8 +210,15 @@ export async function POST(req: Request) {
     );
     let renewTimer: ReturnType<typeof setInterval> | undefined;
     if (hasRedis) {
-        const acquired = await redis.set(lockKey, lockToken, { nx: true, ex: 60 }).catch(() => "OK");
-        if (!acquired) {
+        const acquired = await redis.set(lockKey, lockToken, { nx: true, ex: 60 }).catch(() => null);
+        const lockState = resolveRedisLockState(acquired);
+        if (lockState === "unavailable") {
+            return new Response("Concurrency service unavailable. Please try again shortly.", {
+                status: 503,
+                headers: { "Retry-After": "5" },
+            });
+        }
+        if (lockState === "contended") {
             return new Response("A response is already generating for this conversation.", { status: 409 });
         }
         renewTimer = setInterval(() => {
@@ -214,17 +245,29 @@ export async function POST(req: Request) {
         operation: alreadySaved ? "regenerate" : "new",
     }).catch(() => null);
 
-    const systemPrompt =
+    const baseSystemPrompt =
         contextResult?.systemPrompt ??
         (conversation.systemPrompt ?? "You are ChaiGpt , a helpful assistant");
+    const systemPrompt = currentLocation
+        ? `${baseSystemPrompt}\n\nThe user explicitly requested a nearby search and shared their current device location for this request. Use the nearby_places or search_places tool, which will use that location and fetch live results. Do not reveal the raw coordinates or use the location for unrelated requests.`
+        : baseSystemPrompt;
     const recentMessages = contextResult?.messages ?? cleanRecentMessages;
 
-    const quotaCheck = await reserveQuotaForRequest({
-        userId: user.id,
-        conversationId: id,
-        requestId: message.id,
-        estimatedTokens: contextResult?.estimatedInputTokens ?? 0,
-    }).catch(() => ({ allowed: true, status: null }));
+    let quotaCheck: Awaited<ReturnType<typeof reserveQuotaForRequest>>;
+    try {
+        quotaCheck = await reserveQuotaForRequest({
+            userId: user.id,
+            conversationId: id,
+            requestId: message.id,
+            estimatedTokens: contextResult?.estimatedInputTokens ?? 0,
+        });
+    } catch (error) {
+        console.error("Failed to reserve chat quota:", error);
+        return new Response("Usage service unavailable. Please try again shortly.", {
+            status: 503,
+            headers: { "Retry-After": "5" },
+        });
+    }
     if (!quotaCheck.allowed) {
         return Response.json(
             { error: "Monthly token quota exceeded.", resetAt: quotaCheck.status?.resetAt ?? null },
@@ -237,7 +280,12 @@ export async function POST(req: Request) {
         model: getChatModel(effectiveModel),
         system: systemPrompt,
         messages: await convertToModelMessages(recentMessages),
-        tools: getRegisteredChatTools({ userId: user.id, conversationId: id }),
+        maxOutputTokens: 2_048,
+        tools: getRegisteredChatTools({
+            userId: user.id,
+            conversationId: id,
+            currentLocation,
+        }),
         stopWhen: stepCountIs(12),
         abortSignal: req.signal,
         onAbort: async ({ steps }) => {
@@ -326,6 +374,7 @@ export async function POST(req: Request) {
                 }
             } catch (error) {
                 console.error("Failed to persist final messages:", error);
+                throw error;
             } finally {
                 if (renewTimer) {
                     clearInterval(renewTimer);

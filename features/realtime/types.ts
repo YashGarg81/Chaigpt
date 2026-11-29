@@ -11,19 +11,21 @@ export class RealtimeProviderError extends Error {
   readonly code: RealtimeErrorCode;
   readonly provider: string;
   readonly httpStatus?: number;
+  readonly retryAfter?: string | null;
   readonly transient: boolean;
 
   constructor(
     code: RealtimeErrorCode,
     provider: string,
     message: string,
-    options?: { httpStatus?: number; transient?: boolean }
+    options?: { httpStatus?: number; retryAfter?: string | null; transient?: boolean }
   ) {
     super(message);
     this.name = "RealtimeProviderError";
     this.code = code;
     this.provider = provider;
     this.httpStatus = options?.httpStatus;
+    this.retryAfter = options?.retryAfter;
     this.transient = options?.transient ?? (code === "TIMEOUT" || code === "RATE_LIMITED" || code === "PROVIDER_UNAVAILABLE");
   }
 }

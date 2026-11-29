@@ -2,11 +2,16 @@ import crypto from "node:crypto";
 import { redis as defaultRedis } from "@/lib/redis";
 
 let cacheRedis: Pick<typeof defaultRedis, "get" | "set" | "del"> = defaultRedis;
+let cacheNow = () => Date.now();
 
 export function setRealtimeCacheRedisForTests(
   client: Pick<typeof defaultRedis, "get" | "set" | "del"> | null
 ): void {
   cacheRedis = client ?? defaultRedis;
+}
+
+export function setRealtimeCacheClockForTests(clock: (() => number) | null): void {
+  cacheNow = clock ?? (() => Date.now());
 }
 
 export interface CacheEnvelope<T> {
@@ -42,7 +47,24 @@ export async function getCachedRealtimeValue<T>(
     const raw = await cacheRedis.get<string | CacheEnvelope<T>>(key);
     if (!raw) return null;
     const parsed = typeof raw === "string" ? (JSON.parse(raw) as CacheEnvelope<T>) : raw;
-    if (!parsed || typeof parsed !== "object" || !("value" in parsed) || !parsed.cachedAt) {
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !("value" in parsed) ||
+      typeof parsed.cachedAt !== "string" ||
+      !Number.isFinite(parsed.ttlSeconds) ||
+      parsed.ttlSeconds <= 0
+    ) {
+      return null;
+    }
+    const cachedAt = Date.parse(parsed.cachedAt);
+    const ageMs = cacheNow() - cachedAt;
+    if (!Number.isFinite(cachedAt) || ageMs < 0 || ageMs >= parsed.ttlSeconds * 1000) {
+      try {
+        await cacheRedis.del(key);
+      } catch {
+        // Expired or malformed cache entries must not block a provider refresh.
+      }
       return null;
     }
     return parsed;
@@ -57,11 +79,11 @@ export async function setCachedRealtimeValue<T>(
   value: T,
   ttlSeconds: number
 ): Promise<void> {
-  if (ttlSeconds <= 0) return;
+  if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) return;
   try {
     const envelope: CacheEnvelope<T> = {
       value,
-      cachedAt: new Date().toISOString(),
+      cachedAt: new Date(cacheNow()).toISOString(),
       ttlSeconds,
     };
     await cacheRedis.set(key, JSON.stringify(envelope), { ex: ttlSeconds });
@@ -85,8 +107,13 @@ export async function invalidateRealtimeCacheKey(key: string): Promise<void> {
 export async function withRealtimeCache<T>(
   key: string,
   ttlSeconds: number,
-  fetcher: () => Promise<T>
+  fetcher: () => Promise<T>,
+  options: { forceRefresh?: boolean } = {}
 ): Promise<{ value: T; cacheHit: boolean; cachedAt?: string }> {
+  if (options.forceRefresh) {
+    return { value: await fetcher(), cacheHit: false };
+  }
+
   const existing = await getCachedRealtimeValue<T>(key);
   if (existing) {
     return { value: existing.value, cacheHit: true, cachedAt: existing.cachedAt };

@@ -23,6 +23,11 @@ import { toast } from 'sonner';
 import { ChatEmpty } from './chat-empty';
 import { ChatMessages } from './chat-messages';
 import { ChatComposer } from './chat-composer';
+import {
+    requestCurrentBrowserLocation,
+    requestsCurrentLocation,
+} from '@/features/maps/utils/user-location';
+import type { UserLocation } from '@/features/maps/utils/user-location';
 
 type ConversationViewProps = {
     conversationId: string;
@@ -189,7 +194,24 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
                         .map((p) => p.text)
                         .join("") ?? ""
                 }
-                onSend={(text, attachmentIds, attachmentsMeta) => {
+                onSend={async (text, attachmentIds, attachmentsMeta) => {
+                    let currentLocation: UserLocation | undefined;
+                    if (requestsCurrentLocation(text)) {
+                        const locationRequest = requestCurrentBrowserLocation();
+                        toast.info("Your device location will be used only for this nearby search.");
+                        try {
+                            currentLocation = await locationRequest;
+                        } catch (err) {
+                            return err instanceof Error
+                                ? err.message
+                                : "Unable to get your current location. Allow location access or specify an area.";
+                        }
+                    }
+
+                    const body = {
+                        ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+                        ...(currentLocation ? { currentLocation } : {}),
+                    };
                     void sendMessage(
                         {
                             text,
@@ -197,7 +219,7 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
                                 ? { metadata: { attachments: attachmentsMeta } }
                                 : {}),
                         },
-                        attachmentIds.length > 0 ? { body: { attachmentIds } } : undefined
+                        Object.keys(body).length > 0 ? { body } : undefined
                     );
                 }}
                 onStop={stop}

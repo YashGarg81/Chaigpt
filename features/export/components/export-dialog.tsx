@@ -15,6 +15,7 @@ export function ExportDialog({ conversationId, open, onClose }: ExportDialogProp
   const [includeAttachments, setIncludeAttachments] = useState(true);
   const [includeMetadata, setIncludeMetadata] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -27,19 +28,44 @@ export function ExportDialog({ conversationId, open, onClose }: ExportDialogProp
 
   if (!open) return null;
 
-  function handleExport() {
+  async function handleExport() {
     setIsExporting(true);
+    setExportError(null);
     const params = new URLSearchParams({
       format,
       includeTimestamps: String(includeTimestamps),
       includeAttachments: String(includeAttachments),
       includeMetadata: String(includeMetadata),
     });
-    window.location.href = `/api/conversations/${encodeURIComponent(conversationId)}/export?${params.toString()}`;
-    setTimeout(() => {
-      setIsExporting(false);
+    try {
+      const response = await fetch(
+        `/api/conversations/${encodeURIComponent(conversationId)}/export?${params.toString()}`
+      );
+      if (!response.ok) {
+        throw new Error("Could not export this conversation");
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("Content-Disposition");
+      const filenameMatch = disposition?.match(/filename="?([^"]+)"?/i);
+      const filename =
+        filenameMatch?.[1] ??
+        `conversation.${format === "md" ? "md" : format}`;
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(objectUrl);
       onClose();
-    }, 400);
+    } catch (error) {
+      setExportError(
+        error instanceof Error ? error.message : "Could not export this conversation"
+      );
+    } finally {
+      setIsExporting(false);
+    }
   }
 
   return (
@@ -112,6 +138,11 @@ export function ExportDialog({ conversationId, open, onClose }: ExportDialogProp
               <span>Include conversation metadata</span>
             </label>
           </div>
+          {exportError ? (
+            <p role="alert" className="text-xs text-destructive">
+              {exportError}
+            </p>
+          ) : null}
         </div>
 
         <div className="mt-5 flex justify-end gap-2">
@@ -125,7 +156,7 @@ export function ExportDialog({ conversationId, open, onClose }: ExportDialogProp
           <button
             type="button"
             disabled={isExporting}
-            onClick={handleExport}
+            onClick={() => void handleExport()}
             className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground disabled:opacity-50"
           >
             <Download className="h-4 w-4" />

@@ -40,9 +40,8 @@ export interface ProviderPolicy {
 }
 
 /**
- * Centralized Phase 0 provider policy registry.
- * All external real-time providers remain deactivated (`productionActivationPermitted: false`)
- * during Phase 0.
+ * Centralized provider policy registry. Production activation is enabled only
+ * where pricing and commercial eligibility have been verified.
  */
 export const PROVIDER_POLICIES: Record<string, ProviderPolicy> = {
   "open-meteo": {
@@ -75,7 +74,7 @@ export const PROVIDER_POLICIES: Record<string, ProviderPolicy> = {
     commercialEligibility: "PERMITTED",
     attributionRequired: false,
     devActivationPermitted: true,
-    productionActivationPermitted: false,
+    productionActivationPermitted: true,
   },
   tavily: {
     providerId: "tavily",
@@ -123,7 +122,7 @@ export const PROVIDER_POLICIES: Record<string, ProviderPolicy> = {
     commercialEligibility: "REQUIRES_PAID_PLAN",
     attributionRequired: true,
     devActivationPermitted: true,
-    productionActivationPermitted: false,
+    productionActivationPermitted: true,
   },
 };
 

@@ -36,7 +36,18 @@ class LocalPrivateStorage implements StorageProvider {
 
   async deleteObject(key: string): Promise<void> {
     const target = resolveSafePath(key);
-    await unlink(target).catch(() => {});
+    try {
+      await unlink(target);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        return;
+      }
+      throw error;
+    }
   }
 }
 
@@ -110,10 +121,13 @@ class S3CompatibleStorage implements StorageProvider {
   }
 
   async deleteObject(key: string): Promise<void> {
-    await fetch(this.objectUrl(key), {
+    const res = await fetch(this.objectUrl(key), {
       method: "DELETE",
       headers: this.authHeaders("DELETE", key),
-    }).catch(() => {});
+    });
+    if (!res.ok) {
+      throw new Error(`S3 deleteObject failed with status ${res.status}`);
+    }
   }
 }
 

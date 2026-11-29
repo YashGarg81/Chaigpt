@@ -27,6 +27,10 @@ describe("Original Phase 3 Gaps: Strict Schemas (3.2), Hybrid Intent (3.3), Mult
     const weather = detectRealtimeIntent("What is the weather in Tokyo?");
     expect(weather.needsRealtime).toBe(true);
     expect(weather.categories).toEqual(["weather"]);
+    expect(weather.suggestedTools).toEqual([
+      "geocode_weather_location",
+      "get_weather",
+    ]);
 
     const mixed = detectRealtimeIntent("Find the current weather in Tokyo and search for the latest weather warnings.");
     expect(mixed.needsRealtime).toBe(true);

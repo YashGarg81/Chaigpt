@@ -12,7 +12,7 @@ describe("Phase 6: Security Hardening", () => {
     expect(headerMap.get("X-Content-Type-Options")).toBe("nosniff");
     expect(headerMap.get("X-Frame-Options")).toBe("DENY");
     expect(headerMap.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
-    expect(headerMap.get("Permissions-Policy")).toBe("camera=(), microphone=(self), geolocation=()");
+    expect(headerMap.get("Permissions-Policy")).toBe("camera=(), microphone=(self), geolocation=(self)");
     expect(headerMap.get("X-DNS-Prefetch-Control")).toBe("off");
   });
 
