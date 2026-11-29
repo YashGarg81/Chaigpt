@@ -1,5 +1,6 @@
 "use client";
 
+import { useAuth } from "@clerk/nextjs";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
@@ -23,9 +24,11 @@ import { queryKeys } from "../utils/query-keys";
 
 /** Fetches all active conversations for the sidebar via React Query. */
 export function useConversations() {
+  const { isLoaded, userId } = useAuth();
   return useQuery({
-    queryKey: queryKeys.conversations.all,
+    queryKey: [...queryKeys.conversations.all, userId ?? "anon"],
     queryFn: () => listConversations(),
+    enabled: isLoaded && Boolean(userId),
   });
 }
 
