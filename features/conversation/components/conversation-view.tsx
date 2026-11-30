@@ -78,6 +78,89 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
     const [controlsOpen, setControlsOpen] = useState(false);
     const [activeModel, setActiveModel] = useState("openrouter/free");
 
+    async function submitUserMessage(
+        text: string,
+        attachmentIds: string[],
+        attachmentsMeta: Array<{
+            id: string;
+            originalName: string;
+            mimeType: string;
+            sizeBytes: number;
+            fileExtension: string;
+        }>
+    ): Promise<string | void> {
+        if (status !== "ready" && status !== "error") {
+            toast.info("Please wait for the current response to finish or stop it first.");
+            return "A response is already in progress.";
+        }
+
+        let currentLocation: UserLocation | undefined;
+        if (requestsCurrentLocation(text)) {
+            const locationRequest = requestCurrentBrowserLocation();
+            toast.info("Your device location will be used only for this nearby search.");
+            try {
+                currentLocation = await locationRequest;
+            } catch (err) {
+                const msg = err instanceof Error
+                    ? err.message
+                    : "Unable to get your current location. Allow location access or specify an area.";
+                toast.error(msg);
+                return msg;
+            }
+        }
+
+        const body = {
+            ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+            ...(currentLocation ? { currentLocation } : {}),
+        };
+        try {
+            await sendMessage(
+                {
+                    text,
+                    ...(attachmentsMeta.length > 0
+                        ? { metadata: { attachments: attachmentsMeta } }
+                        : {}),
+                },
+                Object.keys(body).length > 0 ? { body } : undefined
+            );
+        } catch (err) {
+            const message =
+                err instanceof Error ? err.message : "Failed to send message.";
+            toast.error(message);
+            return message;
+        }
+    }
+
+    async function regenerateWithLocation(overrideText?: string): Promise<void> {
+        const targetText =
+            overrideText ??
+            messages
+                .filter((m) => m.role === "user")
+                .at(-1)
+                ?.parts.filter((p): p is { type: "text"; text: string } => p.type === "text")
+                .map((p) => p.text)
+                .join("") ??
+            "";
+
+        let currentLocation: UserLocation | undefined;
+        if (targetText && requestsCurrentLocation(targetText)) {
+            const locationRequest = requestCurrentBrowserLocation();
+            toast.info("Your device location will be used only for this nearby search.");
+            try {
+                currentLocation = await locationRequest;
+            } catch (err) {
+                toast.error(
+                    err instanceof Error
+                        ? err.message
+                        : "Unable to get your current location. Allow location access or specify an area."
+                );
+                return;
+            }
+        }
+
+        await regenerate(currentLocation ? { body: { currentLocation } } : undefined);
+    }
+
     return (
         <div className="flex h-full min-h-0 flex-1 flex-col">
             <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b px-3">
@@ -149,7 +232,7 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
             {messages.length === 0 ? (
                 <ChatEmpty
                     onSelectPrompt={(prompt) => {
-                        void sendMessage({ text: prompt });
+                        void submitUserMessage(prompt, [], []);
                     }}
                 />
             ) : (
@@ -158,14 +241,14 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
                     status={status}
                     error={error}
                     onRegenerate={() => {
-                        void regenerate();
+                        void regenerateWithLocation();
                     }}
                     onEditMessage={async (messageId, newContent) => {
                         try {
                             await editMessageAndBranch(conversationId, messageId, newContent);
                             await queryClient.invalidateQueries({ queryKey: ["branches", conversationId] });
                             router.refresh();
-                            void regenerate();
+                            await regenerateWithLocation(newContent);
                         } catch (err) {
                             toast.error(err instanceof Error ? err.message : "Failed to edit message");
                         }
@@ -194,46 +277,9 @@ export const ConversationView = ({ conversationId, initialMessages }: Conversati
                         .map((p) => p.text)
                         .join("") ?? ""
                 }
-                onSend={async (text, attachmentIds, attachmentsMeta) => {
-                    if (status !== "ready" && status !== "error") {
-                        toast.info("Please wait for the current response to finish or stop it first.");
-                        return "A response is already in progress.";
-                    }
-
-                    let currentLocation: UserLocation | undefined;
-                    if (requestsCurrentLocation(text)) {
-                        const locationRequest = requestCurrentBrowserLocation();
-                        toast.info("Your device location will be used only for this nearby search.");
-                        try {
-                            currentLocation = await locationRequest;
-                        } catch (err) {
-                            return err instanceof Error
-                                ? err.message
-                                : "Unable to get your current location. Allow location access or specify an area.";
-                        }
-                    }
-
-                    const body = {
-                        ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
-                        ...(currentLocation ? { currentLocation } : {}),
-                    };
-                    try {
-                        await sendMessage(
-                            {
-                                text,
-                                ...(attachmentsMeta.length > 0
-                                    ? { metadata: { attachments: attachmentsMeta } }
-                                    : {}),
-                            },
-                            Object.keys(body).length > 0 ? { body } : undefined
-                        );
-                    } catch (err) {
-                        const message =
-                            err instanceof Error ? err.message : "Failed to send message.";
-                        toast.error(message);
-                        return message;
-                    }
-                }}
+                onSend={(text, attachmentIds, attachmentsMeta) =>
+                    submitUserMessage(text, attachmentIds, attachmentsMeta)
+                }
                 onStop={stop}
                 isSending={status !== "ready" && status !== "error"}
                 autoFocus

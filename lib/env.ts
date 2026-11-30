@@ -1,20 +1,24 @@
+// Load environment variables from .env (if present)
+import 'dotenv/config';
+
 /**
- * Validates required server environment variables and returns them.
- *
- * @throws {Error} When a required environment variable is missing.
+ * Returns the value of a required environment variable.
+ * Throws if the variable is missing or empty.
+ * Strips surrounding quotes that may appear in .env files.
  */
 export function getRequiredEnv(name: string): string {
-  const value = process.env[name];
-  if (!value || !value.trim()) {
+  const raw = process.env[name];
+  if (!raw || !raw.trim()) {
     throw new Error(`Missing required environment variable: ${name}`);
   }
-  return value;
+  // Remove surrounding double quotes (common when values are quoted in .env)
+  const cleaned = raw.replace(/^"+|"+$/g, "").trim();
+  return cleaned;
 }
 
 /**
  * Returns the configured OpenRouter API key from `OPENROUTER_API_KEY`.
- *
- * @throws {Error} When `OPENROUTER_API_KEY` is not set.
+ * Throws if the variable is missing.
  */
 export function getOpenRouterApiKey(): string {
   const key = process.env.OPENROUTER_API_KEY?.trim();

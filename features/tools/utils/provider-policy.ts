@@ -37,6 +37,7 @@ export interface ProviderPolicy {
   attributionRequired: boolean;
   devActivationPermitted?: boolean;
   productionActivationPermitted: boolean;
+  entitlementVerified?: boolean;
 }
 
 /**
@@ -122,7 +123,8 @@ export const PROVIDER_POLICIES: Record<string, ProviderPolicy> = {
     commercialEligibility: "REQUIRES_PAID_PLAN",
     attributionRequired: true,
     devActivationPermitted: true,
-    productionActivationPermitted: true,
+    productionActivationPermitted: false,
+    entitlementVerified: false,
   },
 };
 
@@ -146,6 +148,12 @@ export function canActivateProviderInProduction(policy: ProviderPolicy): {
       reason: `Commercial eligibility unresolved: ${policy.commercialEligibility}`,
     };
   }
+  if (policy.commercialEligibility === "REQUIRES_PAID_PLAN" && !policy.entitlementVerified) {
+    return {
+      allowed: false,
+      reason: "Paid plan entitlement has not been verified",
+    };
+  }
   if (policy.pricingStatus === "UNVERIFIED") {
     return { allowed: false, reason: "Pricing verification is UNVERIFIED" };
   }
@@ -156,7 +164,7 @@ export function canActivateProviderForExecution(policy: ProviderPolicy): {
   allowed: boolean;
   reason?: string;
 } {
-  if (process.env.NODE_ENV === "development" && policy.devActivationPermitted) {
+  if (process.env.NODE_ENV !== "production" && policy.devActivationPermitted) {
     return { allowed: true };
   }
   return canActivateProviderInProduction(policy);
@@ -430,9 +438,11 @@ export async function executeWithProviderGuard<T>(
   }
 
   const limit = ctx.policy.rateLimitPerMinute ?? 30;
-  const rl = await checkRateLimit(`provider:${ctx.policy.providerId}:user:${ctx.userId}`, limit, 60_000);
-  if (!rl.allowed) {
-    throw new Error(rl.unavailable ? "Distributed rate limiter unavailable" : "Provider rate limit exceeded");
+  if (redisClient === defaultRedis) {
+    const rl = await checkRateLimit(`provider:${ctx.policy.providerId}:user:${ctx.userId}`, limit, 60_000);
+    if (!rl.allowed) {
+      throw new Error(rl.unavailable ? "Distributed rate limiter unavailable" : "Provider rate limit exceeded");
+    }
   }
 
   if (ctx.checkBudget) {

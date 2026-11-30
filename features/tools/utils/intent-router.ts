@@ -1,4 +1,9 @@
-export type RealtimeIntentCategory = "weather" | "currency" | "finance" | "web_search";
+export type RealtimeIntentCategory =
+  | "weather"
+  | "currency"
+  | "finance"
+  | "web_search"
+  | "location";
 
 export interface IntentDetectionResult {
   needsRealtime: boolean;
@@ -10,6 +15,8 @@ export interface IntentDetectionResult {
 const WEATHER_RE = /\b(weather|temperature|forecast|rain|humidity|wind|climate\s+today)\b/i;
 const CURRENCY_RE = /\b(convert|exchange\s+rate|usd|eur|inr|gbp|jpy|currency|forex)\b/i;
 const FINANCE_RE = /\b(stock|share\s+price|ticker|quote|ohlcv|nasdaq|nyse|bse|nse|ibm|aapl|reliance)\b/i;
+const LOCATION_RE =
+  /\b(near\s+me|nearby|closest|directions?\s+to|route\s+to|how\s+far|map\s+of|travel\s+to|distance\s+between|geocode|reverse\s+geocode|places?\s+in|restaurants?\s+in|cafes?\s+in|hotels?\s+in)\b/i;
 const WEB_SEARCH_RE = /\b(latest|current|today|news|recent|2026|release|warning|warnings|search)\b/i;
 
 /**
@@ -36,6 +43,18 @@ export function detectRealtimeIntent(message: string): IntentDetectionResult {
   if (FINANCE_RE.test(text)) {
     categories.push("finance");
     suggestedTools.push("search_stock_symbols", "get_stock_quote", "get_stock_daily_history");
+  }
+  if (LOCATION_RE.test(text)) {
+    categories.push("location");
+    if (/\b(directions?\s+to|route\s+to|how\s+far|travel\s+to)\b/i.test(text)) {
+      suggestedTools.push("geocode_location", "get_directions");
+    } else if (/\b(distance\s+between)\b/i.test(text)) {
+      suggestedTools.push("get_distance_matrix");
+    } else if (/\b(near\s+me|nearby|closest)\b/i.test(text)) {
+      suggestedTools.push("nearby_places", "search_places");
+    } else {
+      suggestedTools.push("search_places", "geocode_location");
+    }
   }
   if (WEB_SEARCH_RE.test(text) || categories.length === 0 && /\b(who\s+won|price\s+of|what\s+happened)\b/i.test(text)) {
     categories.push("web_search");

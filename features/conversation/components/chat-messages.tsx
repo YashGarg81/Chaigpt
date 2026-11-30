@@ -105,13 +105,82 @@ function renderOlaMapsToolCards(message: UIMessage) {
         : type.startsWith("tool-")
           ? type.slice(5)
           : "";
-    if (!["get_directions", "search_places", "nearby_places", "geocode_location", "get_distance_matrix"].includes(toolName)) {
+    if (!["get_directions", "search_places", "nearby_places", "geocode_location", "get_distance_matrix", "get_route_optimization"].includes(toolName)) {
       continue;
     }
     const output = isRecord(part.output) ? part.output : undefined;
     if (!output) continue;
     if (typeof output.error === "string") continue;
     const result = isRecord(output.data) ? output.data : output;
+
+    if (toolName === "get_distance_matrix") {
+      const rows = Array.isArray(result.rows) ? result.rows.filter(isRecord) : [];
+      const pairsCount = typeof result.pairsCount === "number" ? result.pairsCount : 0;
+      if (rows.length > 0 || pairsCount > 0) {
+        cards.push(
+          <div key={`ola-${i}`} className="mb-3 overflow-hidden rounded-lg border bg-card p-3 text-card-foreground">
+            <div className="mb-2 flex items-center justify-between text-xs">
+              <span className="font-medium text-foreground">Distance Matrix</span>
+              <span className="text-muted-foreground">{pairsCount} pairs</span>
+            </div>
+            <div className="space-y-1.5 text-xs">
+              {rows.slice(0, 5).map((row, rIdx) => {
+                const elements = Array.isArray(row.elements) ? row.elements.filter(isRecord) : [];
+                return (
+                  <div key={rIdx} className="rounded border bg-muted/30 px-2.5 py-1.5">
+                    <span className="font-medium text-foreground">Origin {rIdx + 1}: </span>
+                    {elements.map((el, eIdx) => {
+                      const dKm = typeof el.distanceMeters === "number" ? `${(el.distanceMeters / 1000).toFixed(2)} km` : "N/A";
+                      const dMin = typeof el.durationSeconds === "number" ? `${Math.round(el.durationSeconds / 60)} min` : "N/A";
+                      return (
+                        <span key={eIdx} className="mr-2 text-muted-foreground">
+                          Dest {eIdx + 1}: {el.status === "OK" ? `${dKm} (${dMin})` : String(el.status ?? "UNREACHABLE")}
+                        </span>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      }
+      continue;
+    }
+
+    if (toolName === "get_route_optimization") {
+      const distKm = typeof result.distanceMeters === "number" ? (result.distanceMeters / 1000).toFixed(2) : null;
+      const durMin = typeof result.durationSeconds === "number" ? Math.round(result.durationSeconds / 60) : null;
+      const waypointOrder = Array.isArray(result.waypointOrder)
+        ? result.waypointOrder.filter((n): n is number => typeof n === "number")
+        : [];
+      const routeCoordinates = Array.isArray(result.routeCoordinates)
+        ? result.routeCoordinates.filter(isRouteCoordinate)
+        : [];
+      cards.push(
+        <div key={`ola-${i}`} className="mb-3 overflow-hidden rounded-lg border bg-card text-card-foreground">
+          <div className="flex items-center justify-between px-3 py-2 text-xs">
+            <span className="font-medium text-foreground">Optimized Route</span>
+            {distKm && durMin !== null ? (
+              <span className="text-muted-foreground">{distKm} km · {durMin} min</span>
+            ) : null}
+          </div>
+          {routeCoordinates.length > 0 ? (
+            <OlaMapsWebSdkComponent
+              heightClassName="h-56"
+              routeCoordinates={routeCoordinates}
+              className="rounded-none border-x-0"
+            />
+          ) : null}
+          {waypointOrder.length > 0 ? (
+            <div className="px-3 py-2 text-xs text-muted-foreground">
+              Stop order: {waypointOrder.map((idx) => `#${idx + 1}`).join(" → ")}
+            </div>
+          ) : null}
+        </div>
+      );
+      continue;
+    }
 
     if (toolName === "get_directions") {
       const distKm = typeof result.distanceMeters === "number" ? (result.distanceMeters / 1000).toFixed(2) : null;

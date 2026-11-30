@@ -1,7 +1,9 @@
 import { loadChatMessages, saveChatMessages } from "@/features/ai/actions/chat-store";
+import { requestsCurrentLocation } from "@/features/maps/utils/user-location";
 import { getChatModel } from "@/features/ai/utils/model";
 import { resolveRedisLockState } from "@/features/ai/utils/chat-resilience";
 import { getRegisteredChatTools } from "@/features/tools/utils/tool-registry";
+import { detectRealtimeIntent } from "@/features/tools/utils/intent-router";
 import { generateConversationTitle } from "@/features/ai/utils/title";
 import { requireUser } from "@/features/auth/action/require-user";
 import {
@@ -209,6 +211,24 @@ export async function POST(req: Request) {
         process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
     );
     let renewTimer: ReturnType<typeof setInterval> | undefined;
+    let lockReleased = false;
+    const releaseLockOnce = async () => {
+        if (lockReleased) return;
+        lockReleased = true;
+        if (renewTimer) {
+            clearInterval(renewTimer);
+            renewTimer = undefined;
+        }
+        if (hasRedis) {
+            await redis
+                .eval(
+                    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+                    [lockKey],
+                    [lockToken]
+                )
+                .catch(() => {});
+        }
+    };
     if (hasRedis) {
         const acquired = await redis.set(lockKey, lockToken, { nx: true, ex: 60 }).catch(() => null);
         const lockState = resolveRedisLockState(acquired);
@@ -249,9 +269,13 @@ export async function POST(req: Request) {
         contextResult?.systemPrompt ??
         (conversation.systemPrompt ??
             "You are ChaiGPT, a helpful, concise, and intent-focused assistant. Answer directly and accurately without unnecessary filler.");
+    const intent = detectRealtimeIntent(userText);
+    const intentGuidance = intent.needsRealtime
+        ? `\n\nDetected real-time intent (${intent.categories.join(", ")}). Prefer using the relevant registered tools (${intent.suggestedTools.join(", ")}) rather than guessing.`
+        : "";
     const systemPrompt = currentLocation
-        ? `${baseSystemPrompt}\n\nThe user explicitly requested a nearby search and shared their current device location for this request. Use the nearby_places or search_places tool, which will use that location and fetch live results. Do not reveal the raw coordinates or use the location for unrelated requests.`
-        : baseSystemPrompt;
+        ? `${baseSystemPrompt}${intentGuidance}\n\nThe user explicitly requested a nearby search and shared their current device location for this request. Use the nearby_places or search_places tool, which will use that location and fetch live results. Do not reveal the raw coordinates or use the location for unrelated requests.`
+        : `${baseSystemPrompt}${intentGuidance}`;
     const recentMessages = contextResult?.messages ?? cleanRecentMessages;
 
     let quotaCheck: Awaited<ReturnType<typeof reserveQuotaForRequest>>;
@@ -263,6 +287,7 @@ export async function POST(req: Request) {
             estimatedTokens: contextResult?.estimatedInputTokens ?? 0,
         });
     } catch (error) {
+        await releaseLockOnce();
         console.error("Failed to reserve chat quota:", error);
         return new Response("Usage service unavailable. Please try again shortly.", {
             status: 503,
@@ -270,6 +295,7 @@ export async function POST(req: Request) {
         });
     }
     if (!quotaCheck.allowed) {
+        await releaseLockOnce();
         return Response.json(
             { error: "Monthly token quota exceeded.", resetAt: quotaCheck.status?.resetAt ?? null },
             { status: 429 }
@@ -286,6 +312,8 @@ export async function POST(req: Request) {
             userId: user.id,
             conversationId: id,
             currentLocation,
+            requiresCurrentLocation: requestsCurrentLocation(userText),
+            signal: req.signal,
         }),
         stopWhen: stepCountIs(12),
         abortSignal: req.signal,
@@ -308,11 +336,13 @@ export async function POST(req: Request) {
                     requestId: message.id,
                 });
             }
+            await releaseLockOnce();
         },
     });
 
     Promise.resolve(result.consumeStream()).catch((error) => {
         console.error("Stream consumption error:", error);
+        void releaseLockOnce();
     });
 
     return createUIMessageStreamResponse({
@@ -322,6 +352,7 @@ export async function POST(req: Request) {
            generateMessageId:createIdGenerator({prefix:"msg" , size:16}),
            onError: (error) => {
             console.error("AI stream error:", error);
+            void releaseLockOnce();
             return "An error occurred while generating the response.";
            },
            onEnd:async({messages:finalMessages})=>{
@@ -377,18 +408,7 @@ export async function POST(req: Request) {
                 console.error("Failed to persist final messages:", error);
                 throw error;
             } finally {
-                if (renewTimer) {
-                    clearInterval(renewTimer);
-                }
-                if (hasRedis) {
-                    await redis
-                        .eval(
-                            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-                            [lockKey],
-                            [lockToken]
-                        )
-                        .catch(() => {});
-                }
+                await releaseLockOnce();
             }
            }
         })

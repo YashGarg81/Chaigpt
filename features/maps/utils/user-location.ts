@@ -2,12 +2,14 @@ export interface UserLocation {
   latitude: number;
   longitude: number;
   capturedAt: number;
+  accuracyMeters?: number;
 }
 
 export type LocationPermissionState = PermissionState | "unknown";
 
 const MAX_LOCATION_AGE_MS = 2 * 60 * 1000;
 const MAX_FUTURE_SKEW_MS = 30 * 1000;
+const MAX_ACCURACY_METERS = 1_000;
 
 export function requestsCurrentLocation(text: string): boolean {
   return /\b(?:near\s+(?:me|my\s+location)|nearby|around\s+(?:me|here|my\s+location)|near\s+here|close(?:st)?\s+to\s+(?:me|my\s+location)|nearest\s+to\s+(?:me|my\s+location)|close\s+by|my\s+current\s+location|where\s+i\s+am)\b/i.test(
@@ -45,7 +47,7 @@ export function parseUserLocation(
   const location = value as Record<string, unknown>;
   if (
     Object.keys(location).some(
-      (key) => !["latitude", "longitude", "capturedAt"].includes(key)
+      (key) => !["latitude", "longitude", "capturedAt", "accuracyMeters"].includes(key)
     ) ||
     typeof location.latitude !== "number" ||
     !Number.isFinite(location.latitude) ||
@@ -56,7 +58,12 @@ export function parseUserLocation(
     location.longitude < -180 ||
     location.longitude > 180 ||
     typeof location.capturedAt !== "number" ||
-    !Number.isFinite(location.capturedAt)
+    !Number.isFinite(location.capturedAt) ||
+    (location.accuracyMeters !== undefined &&
+      (typeof location.accuracyMeters !== "number" ||
+        !Number.isFinite(location.accuracyMeters) ||
+        location.accuracyMeters < 0 ||
+        location.accuracyMeters > MAX_ACCURACY_METERS))
   ) {
     return null;
   }
@@ -68,6 +75,9 @@ export function parseUserLocation(
     latitude: location.latitude,
     longitude: location.longitude,
     capturedAt: location.capturedAt,
+    ...(location.accuracyMeters !== undefined
+      ? { accuracyMeters: location.accuracyMeters }
+      : {}),
   };
 }
 
@@ -83,18 +93,36 @@ export function requestCurrentBrowserLocation(): Promise<UserLocation> {
       (position) => {
         const now = Date.now();
         const rawTs = position.timestamp;
-        const capturedAt =
-          typeof rawTs === "number" &&
-          Number.isFinite(rawTs) &&
-          now - rawTs <= MAX_LOCATION_AGE_MS &&
-          now - rawTs >= -MAX_FUTURE_SKEW_MS
-            ? rawTs
-            : now;
+        if (typeof rawTs !== "number" || !Number.isFinite(rawTs)) {
+          reject(new Error("Your browser returned a location without a valid timestamp. Try again or specify an area."));
+          return;
+        }
+        const age = now - rawTs;
+        if (age > MAX_LOCATION_AGE_MS || age < -MAX_FUTURE_SKEW_MS) {
+          reject(new Error("Your browser returned a stale location reading. Try again or specify an area."));
+          return;
+        }
+        const accuracy = position.coords.accuracy;
+        if (
+          typeof accuracy === "number" &&
+          Number.isFinite(accuracy) &&
+          accuracy > MAX_ACCURACY_METERS
+        ) {
+          reject(
+            new Error(
+              `Your current location accuracy (${Math.round(accuracy)}m) is too imprecise for a nearby search. Try again or specify an area.`
+            )
+          );
+          return;
+        }
         const location = parseUserLocation(
           {
             latitude: position.coords.latitude,
             longitude: position.coords.longitude,
-            capturedAt,
+            capturedAt: rawTs,
+            ...(typeof accuracy === "number" && Number.isFinite(accuracy)
+              ? { accuracyMeters: accuracy }
+              : {}),
           },
           now
         );

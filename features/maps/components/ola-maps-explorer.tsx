@@ -17,12 +17,12 @@ interface SelectedPlace {
   longitude: number | null;
 }
 
-type TravelMode = "driving" | "walking" | "bicycling";
+type TravelMode = "driving" | "walking" | "bike";
 
 type JsonRecord = Record<string, unknown>;
 
 function isTravelMode(value: string): value is TravelMode {
-  return value === "driving" || value === "walking" || value === "bicycling";
+  return value === "driving" || value === "walking" || value === "bike";
 }
 
 function isJsonRecord(value: unknown): value is JsonRecord {
@@ -408,7 +408,7 @@ export function OlaMapsExplorer() {
         >
           <option value="driving">Driving</option>
           <option value="walking">Walking</option>
-          <option value="bicycling">Bicycling</option>
+          <option value="bike">Bicycling</option>
         </select>
       </label>
 

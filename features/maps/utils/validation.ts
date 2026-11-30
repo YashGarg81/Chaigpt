@@ -11,7 +11,7 @@ type MapsActionInput =
       originLng: number;
       destLat: number;
       destLng: number;
-      mode: "driving" | "walking" | "bicycling" | "auto";
+      mode: "driving" | "walking" | "bike" | "auto";
     };
 
 export class MapsRequestBodyTooLargeError extends Error {
@@ -170,7 +170,7 @@ export function validateMapsActionInput(value: unknown): MapsActionInput {
       if (
         mode !== "driving" &&
         mode !== "walking" &&
-        mode !== "bicycling" &&
+        mode !== "bike" &&
         mode !== "auto"
       ) {
         return invalidInput("Unsupported travel mode");

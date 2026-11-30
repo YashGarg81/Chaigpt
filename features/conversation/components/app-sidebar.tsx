@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -840,6 +841,10 @@ function ChatItem({
 /** Footer menu with theme toggle and Clerk user account button. */
 function SidebarFooterMenu() {
   const { resolvedTheme, setTheme } = useTheme();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    setMounted(true);
+  }, []);
   const { isLoaded, isSignedIn } = useUser();
 
   return (
@@ -875,7 +880,7 @@ function SidebarFooterMenu() {
       </SidebarMenuItem>
       <SidebarMenuItem>
         <div className="flex items-center gap-2 px-1 py-1.5">
-          {!isLoaded ? (
+          {!mounted || !isLoaded ? (
             <Skeleton
               aria-label="Loading account"
               className="size-8 shrink-0 rounded-full"
