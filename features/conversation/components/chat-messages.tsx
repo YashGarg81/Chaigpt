@@ -1,19 +1,23 @@
 "use client";
 
 import { OlaMapsWebSdkComponent } from "@/features/maps/components/ola-maps-sdk/ola-maps-web-sdk-component";
+import { renderRichToolCards } from "./rich-response-cards";
+import { renderWeatherCurrencyToolCards } from "./weather-currency-cards";
+import { summarizePlaceIntelligence } from "@/features/maps/utils/phase6-intelligence";
 
 import * as React from "react";
+import Image from "next/image";
 import { isTextUIPart, type ChatStatus, type UIMessage } from "ai";
 import {
   CheckIcon,
   CopyIcon,
-  FileTextIcon,
   HistoryIcon,
   PencilIcon,
   RefreshCwIcon,
   AlertCircleIcon,
 } from "lucide-react";
 import type { SentAttachmentMeta } from "./chat-composer";
+import { MessageAttachments } from "@/features/attachments/components/message-attachments";
 import {
   Dialog,
   DialogContent,
@@ -84,6 +88,215 @@ function readCoordinates(
   return { longitude, latitude };
 }
 
+const OLA_TOOL_LABELS: Record<string, string> = {
+  get_directions: "route",
+  search_places: "places",
+  nearby_places: "nearby places",
+  geocode_location: "location",
+  get_distance_matrix: "distance matrix",
+  get_route_optimization: "optimised route",
+  reverse_geocode: "address",
+  get_place_details: "place details",
+  advanced_place_details: "place details",
+  get_elevation: "elevation",
+  get_nearest_roads: "nearest roads",
+  snap_to_road: "snapped roads",
+  get_speed_limits: "speed limits",
+  validate_address: "address validation",
+  get_place_photo: "place photo",
+  manage_geofence: "geofence",
+  get_current_location: "your location",
+  fleet_planner: "fleet plan",
+  street_view: "street view",
+  plan_trip: "trip itinerary",
+};
+
+/** Tools that get a dedicated card further down; everything else here is generic. */
+const OLA_DEDICATED_CARD_TOOLS = new Set([
+  "get_directions",
+  "search_places",
+  "nearby_places",
+  "geocode_location",
+  "get_distance_matrix",
+  "get_route_optimization",
+  "plan_trip",
+]);
+
+/** Only these tools may render a map card at all. */
+const OLA_CARD_TOOLS = new Set([...OLA_DEDICATED_CARD_TOOLS, ...Object.keys(OLA_TOOL_LABELS)]);
+
+function olaText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function olaNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * A compact, structured card for the Ola tools that previously produced no
+ * visible result at all (they fell through the dedicated branches and were
+ * silently dropped). Values are projected from the normalised result; raw
+ * provider JSON is never rendered.
+ */
+function renderStructuredOlaCard(
+  toolName: string,
+  result: Record<string, unknown>
+): React.ReactNode | null {
+  const rows: Array<{ label: string; value: string }> = [];
+  const add = (label: string, value: string | null) => {
+    if (value) rows.push({ label, value });
+  };
+  const coordinates = (lat: unknown, lng: unknown): string | null => {
+    const latitude = olaNumber(lat);
+    const longitude = olaNumber(lng);
+    return latitude === null || longitude === null
+      ? null
+      : `${latitude.toFixed(5)}, ${longitude.toFixed(5)}`;
+  };
+
+  if (toolName === "reverse_geocode") {
+    add("Address", olaText(result.formattedAddress));
+    add("Coordinates", coordinates(result.latitude, result.longitude));
+  } else if (toolName === "get_place_details" || toolName === "advanced_place_details") {
+    const placeSummary = summarizePlaceIntelligence({
+      name: olaText(result.name) ?? "",
+      rating: typeof result.rating === "number" ? result.rating : undefined,
+      openingHours: olaText(result.openingHours) ?? undefined,
+      phone: olaText(result.phone) ?? undefined,
+    });
+    add("Name", placeSummary.name);
+    add("Address", olaText(result.formattedAddress));
+    add("Coordinates", coordinates(result.latitude, result.longitude));
+    add("Rating", placeSummary.rating === null ? "Unavailable" : String(placeSummary.rating));
+    add("Opening hours", placeSummary.openingHours ?? "Unavailable");
+    add("Phone", placeSummary.phone ?? "Unavailable");
+    if (Array.isArray(result.types)) {
+      const types = result.types.filter((t): t is string => typeof t === "string").slice(0, 6);
+      add("Types", types.length > 0 ? types.join(", ") : null);
+    }
+  } else if (toolName === "get_elevation") {
+    add("Coordinates", coordinates(result.latitude, result.longitude));
+    const elevation = olaNumber(result.elevationMeters);
+    add("Elevation", elevation === null ? "Unavailable" : `${elevation.toFixed(1)} m`);
+  } else if (toolName === "get_nearest_roads") {
+    const roads = Array.isArray(result.results) ? result.results.filter(isRecord) : [];
+    add("Road matches", `${roads.length}`);
+    const nearest = roads
+      .map((road) => olaNumber(road.distanceMeters))
+      .filter((distance): distance is number => distance !== null)
+      .sort((a, b) => a - b)[0];
+    add("Nearest road", nearest === undefined ? "Unavailable" : `${nearest.toFixed(0)} m away`);
+  } else if (toolName === "snap_to_road") {
+    const snapped = Array.isArray(result.snappedPoints) ? result.snappedPoints.filter(isRecord) : [];
+    add("Snapped points", `${snapped.length}`);
+    const first = snapped[0];
+    add("First snapped point", first ? coordinates(first.lat, first.lng) : null);
+  } else if (toolName === "get_speed_limits") {
+    const limits = Array.isArray(result.speedLimits) ? result.speedLimits.filter(isRecord) : [];
+    const snapped = Array.isArray(result.snappedPoints) ? result.snappedPoints.filter(isRecord) : [];
+    add("Snapped points", `${snapped.length}`);
+    add("Speed-limit entries", `${limits.length}`);
+    if (limits.length === 0) add("Speed limits", "Unavailable");
+    else {
+      for (const entry of limits.slice(0, 5)) {
+        const index = olaNumber(entry.originalIndex);
+        const speed = olaNumber(entry.speedLimitKmh);
+        if (speed === null) continue;
+        add(index === null ? "Speed limit" : `Point ${index + 1}`, `${speed} km/h`);
+      }
+    }
+  } else if (toolName === "validate_address") {
+    const valid = result.valid === true;
+    add("Verdict", result.valid === undefined ? "Unavailable" : valid ? "Valid address" : "Not a valid address");
+    add("Address", olaText(result.formattedAddress));
+  } else if (toolName === "get_place_photo") {
+    const url = olaText(result.photoUrl);
+    if (url) rows.push({ label: "Photo", value: url });
+  } else if (toolName === "manage_geofence") {
+    const geofences = Array.isArray(result.geofences) ? result.geofences.filter(isRecord) : [];
+    const geofence = isRecord(result.geofence) ? result.geofence : null;
+    if (geofences.length > 0) {
+      add("Geofences", `${geofences.length}`);
+      for (const item of geofences.slice(0, 5)) {
+        add(olaText(item.name) ?? "Geofence", olaText(item.geofenceId));
+      }
+    }
+    if (geofence) {
+      add("Name", olaText(geofence.name));
+      const radius = olaNumber(geofence.radiusMeters);
+      add("Radius", radius === null ? null : `${radius.toFixed(0)} m`);
+      add("Geofence ID", olaText(geofence.geofenceId));
+    }
+    if (typeof result.isInside === "boolean") {
+      add("Entity", result.isInside ? "Inside the geofence" : "Outside the geofence");
+    }
+    if (typeof result.deleted === "boolean" && result.deleted) add("Deleted", "Yes");
+  } else if (toolName === "get_current_location") {
+    add("Coordinates", coordinates(result.latitude, result.longitude));
+    const accuracy = olaNumber(result.accuracyMeters);
+    add("Accuracy", accuracy === null ? null : `Â±${accuracy.toFixed(0)} m`);
+    add("Address", olaText(result.address));
+  }
+
+  if (rows.length === 0) return null;
+  const title = OLA_TOOL_LABELS[toolName] ?? "location data";
+  return (
+    <div className="mb-3 rounded-lg border bg-card p-3 text-xs text-card-foreground">
+      <div className="mb-1.5 font-medium capitalize text-foreground">{title}</div>
+      <dl className="space-y-1">
+        {rows.map((row, index) =>
+          row.label === "Photo" ? (
+            <div key={index}>
+              <dt className="text-muted-foreground">{row.label}</dt>
+              <dd>
+                <a className="underline" href={row.value} rel="noreferrer" target="_blank">
+                  Open photo
+                </a>
+              </dd>
+            </div>
+          ) : (
+            <div key={index} className="flex gap-2">
+              <dt className="shrink-0 text-muted-foreground">{row.label}:</dt>
+              <dd className="text-foreground">{row.value}</dd>
+            </div>
+          )
+        )}
+      </dl>
+    </div>
+  );
+}
+
+/**
+ * Loading and failure states for map tool calls. Previously a pending call
+ * rendered nothing and a failed call was skipped silently, so the chat looked
+ * frozen while the provider worked and gave no signal when it failed.
+ */
+function OlaToolStatus({
+  state,
+  label,
+  message,
+}: {
+  state: "loading" | "error";
+  label: string;
+  message?: string;
+}) {
+  const failed = state === "error";
+  return (
+    <div
+      role={failed ? "alert" : "status"}
+      aria-busy={!failed}
+      className="mb-3 rounded-lg border bg-card px-3 py-2 text-xs text-card-foreground"
+    >
+      <span className="font-medium">
+        {failed ? `Could not load ${label}.` : `Loading ${label}â€¦`}
+      </span>
+      {message ? (
+        <span className="ml-1 text-muted-foreground">{message}</span>
+      ) : null}
+    </div>
+  );
+}
 function renderOlaMapsToolCards(message: UIMessage) {
   if (message.role !== "assistant" || !Array.isArray(message.parts)) return null;
   const cards: React.ReactNode[] = [];
@@ -105,12 +318,35 @@ function renderOlaMapsToolCards(message: UIMessage) {
         : type.startsWith("tool-")
           ? type.slice(5)
           : "";
-    if (!["get_directions", "search_places", "nearby_places", "geocode_location", "get_distance_matrix", "get_route_optimization"].includes(toolName)) {
+    if (!OLA_CARD_TOOLS.has(toolName)) {
       continue;
     }
     const output = isRecord(part.output) ? part.output : undefined;
-    if (!output) continue;
-    if (typeof output.error === "string") continue;
+    const label = OLA_TOOL_LABELS[toolName] ?? "location data";
+    if (!output) {
+      const state = String(part.state ?? "");
+      if (state === "output-error") {
+        const detail =
+          typeof part.errorText === "string" ? part.errorText.slice(0, 200) : "";
+        cards.push(
+          <OlaToolStatus key={`ola-${i}`} state="error" label={label} message={detail} />
+        );
+      } else if (state === "input-available" || state === "input-streaming") {
+        cards.push(<OlaToolStatus key={`ola-${i}`} state="loading" label={label} />);
+      }
+      continue;
+    }
+    if (typeof output.error === "string") {
+      cards.push(
+        <OlaToolStatus
+          key={`ola-${i}`}
+          state="error"
+          label={label}
+          message={output.error.slice(0, 200)}
+        />
+      );
+      continue;
+    }
     const result = isRecord(output.data) ? output.data : output;
 
     if (toolName === "get_distance_matrix") {
@@ -160,9 +396,11 @@ function renderOlaMapsToolCards(message: UIMessage) {
       cards.push(
         <div key={`ola-${i}`} className="mb-3 overflow-hidden rounded-lg border bg-card text-card-foreground">
           <div className="flex items-center justify-between px-3 py-2 text-xs">
-            <span className="font-medium text-foreground">Optimized Route</span>
+            <span className="font-medium text-foreground">
+              {waypointOrder.length > 0 ? "Optimized Route" : "Stop order unavailable"}
+            </span>
             {distKm && durMin !== null ? (
-              <span className="text-muted-foreground">{distKm} km · {durMin} min</span>
+              <span className="text-muted-foreground">{distKm} km Â· {durMin} min</span>
             ) : null}
           </div>
           {routeCoordinates.length > 0 ? (
@@ -174,9 +412,81 @@ function renderOlaMapsToolCards(message: UIMessage) {
           ) : null}
           {waypointOrder.length > 0 ? (
             <div className="px-3 py-2 text-xs text-muted-foreground">
-              Stop order: {waypointOrder.map((idx) => `#${idx + 1}`).join(" → ")}
+              Stop order: {waypointOrder.map((idx) => `#${idx + 1}`).join(" â†’ ")}
             </div>
           ) : null}
+        </div>
+      );
+      continue;
+    }
+
+    if (toolName === "plan_trip") {
+      const rawStops = Array.isArray(result.stops) ? result.stops : [];
+      const stops = rawStops.filter(isRecord);
+      const stopIntelligence = Array.isArray(result.stopIntelligence) ? result.stopIntelligence.filter(isRecord) : [];
+      const routeCoordinates = Array.isArray(result.routeCoordinates)
+        ? result.routeCoordinates.filter(isRouteCoordinate)
+        : [];
+      const distKm = typeof result.distanceMeters === "number" ? (result.distanceMeters / 1000).toFixed(2) : null;
+      const durMin = typeof result.durationSeconds === "number" ? Math.round(result.durationSeconds / 60) : null;
+      const rawWaypointOrder = result.waypointOrder;
+      const waypointOrder = Array.isArray(rawWaypointOrder)
+        ? rawWaypointOrder.filter((index): index is number => typeof index === "number")
+        : null;
+      const optimizationSuggested = waypointOrder !== null && waypointOrder.length === stops.length;
+      const optimizationUnavailable = Array.isArray(output.warnings) &&
+        output.warnings.some((w: unknown) => typeof w === "string" && String(w).includes("did not provide a valid optimized stop order"));
+
+      cards.push(
+        <div key={`ola-${i}`} className="mb-3 overflow-hidden rounded-lg border bg-card text-card-foreground">
+          <div className="flex items-center justify-between px-3 py-2 text-xs">
+            <span className="font-medium text-foreground">
+              {optimizationSuggested ? "Optimized Trip Itinerary" : "Trip Itinerary"}
+            </span>
+            {distKm && durMin !== null ? (
+              <span className="text-muted-foreground">{distKm} km Â· {durMin} min</span>
+            ) : null}
+          </div>
+          {optimizationUnavailable && (
+            <p className="px-3 py-1 text-xs text-muted-foreground">
+              Stop order could not be optimized by the provider; the itinerary is shown in the order you provided.
+            </p>
+          )}
+          {routeCoordinates.length > 0 ? (
+            <OlaMapsWebSdkComponent
+              heightClassName="h-56"
+              routeCoordinates={routeCoordinates}
+              className="rounded-none border-x-0"
+            />
+          ) : null}
+          <div className="px-3 py-2 text-xs text-muted-foreground space-y-1">
+            <div>
+              <span className="font-medium">Stops ({stops.length}):</span>{" "}
+              {stops.map((s, idx) => (
+                <span key={String(idx)} className="ml-1">
+                  {idx + 1}. {String(s.name ?? "Unnamed stop")}{idx < stops.length - 1 ? ", " : ""}
+                </span>
+              ))}
+            </div>
+            {optimizationSuggested && waypointOrder ? (
+              <div>Stop order: {waypointOrder.map((idx) => `#${idx + 1}`).join(" â†’ ")}</div>
+            ) : null}
+          </div>
+          {stopIntelligence.length > 0 && (
+            <div className="px-3 pb-2 text-xs text-muted-foreground">
+              <div className="mb-1 font-medium">Place details</div>
+              {stopIntelligence.map((s, idx) => {
+                const missing = Array.isArray(s.missingFields) && s.missingFields.length > 0
+                  ? ` (unavailable: ${String(s.missingFields.join(", "))})`
+                  : "";
+                return (
+                  <div key={String(idx)} className="truncate">
+                    {String(s.name ?? "Place")}{missing}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       );
       continue;
@@ -200,9 +510,24 @@ function renderOlaMapsToolCards(message: UIMessage) {
       const originLng = typeof inp?.originLng === "number" ? inp.originLng : null;
       const destLat = typeof inp?.destLat === "number" ? inp.destLat : null;
       const destLng = typeof inp?.destLng === "number" ? inp.destLng : null;
+      const waypointCount = Array.isArray(inp?.waypoints) ? inp.waypoints.length : 0;
       const mapMarkers = [];
       if (originLat !== null && originLng !== null) mapMarkers.push({ lat: originLat, lng: originLng, label: "Origin", color: "#22c55e" });
       if (destLat !== null && destLng !== null) mapMarkers.push({ lat: destLat, lng: destLng, label: "Destination", color: "#ef4444" });
+      if (Array.isArray(inp?.waypoints)) {
+        inp.waypoints.slice(0, 25).forEach((waypoint, waypointIndex) => {
+          if (!isRecord(waypoint)) return;
+          const waypointLat = olaNumber(waypoint.latitude);
+          const waypointLng = olaNumber(waypoint.longitude);
+          if (waypointLat === null || waypointLng === null) return;
+          mapMarkers.push({
+            lat: waypointLat,
+            lng: waypointLng,
+            label: `Stop ${waypointIndex + 1}`,
+            color: "#f59e0b",
+          });
+        });
+      }
       const mapCenter: [number, number] | undefined =
         destLat !== null && destLng !== null ? [destLng, destLat] : undefined;
       cards.push(
@@ -210,7 +535,7 @@ function renderOlaMapsToolCards(message: UIMessage) {
           <div className="flex items-center justify-between px-3 py-2 text-xs">
             <span className="font-medium text-foreground">Route Details</span>
             {distKm && durMin !== null ? (
-              <span className="text-muted-foreground">{distKm} km · {durMin} min</span>
+              <span className="text-muted-foreground">{distKm} km Â· {durMin} min</span>
             ) : null}
           </div>
           <OlaMapsWebSdkComponent
@@ -224,6 +549,9 @@ function renderOlaMapsToolCards(message: UIMessage) {
             {hasFullRouteGeometry
               ? "Road-following route geometry from Ola Maps."
               : "Full route geometry is unavailable; this line connects maneuver points and is approximate."}
+            {waypointCount > 0
+              ? ` Via ${waypointCount} stop${waypointCount === 1 ? "" : "s"}.`
+              : ""}
           </p>
           {steps.length > 0 && (
             <div className="border-t px-3 py-3">
@@ -235,7 +563,7 @@ function renderOlaMapsToolCards(message: UIMessage) {
                     <span>
                       {String(step.instruction || "Continue")}
                       {typeof step.distanceMeters === "number" && step.distanceMeters > 0
-                        ? ` · ${step.distanceMeters >= 1000 ? `${(step.distanceMeters / 1000).toFixed(1)} km` : `${step.distanceMeters} m`}`
+                        ? ` Â· ${step.distanceMeters >= 1000 ? `${(step.distanceMeters / 1000).toFixed(1)} km` : `${step.distanceMeters} m`}`
                         : ""}
                     </span>
                   </li>
@@ -263,7 +591,7 @@ function renderOlaMapsToolCards(message: UIMessage) {
                     >
                       <span>{String(alternative.summary || `Suggested Route ${alternativeIndex + 2}`)}</span>
                       <span className="text-muted-foreground">
-                        {[distance, duration].filter(Boolean).join(" · ")}
+                        {[distance, duration].filter(Boolean).join(" Â· ")}
                       </span>
                     </div>
                   );
@@ -333,7 +661,7 @@ function renderOlaMapsToolCards(message: UIMessage) {
                 {visibleItems.map((p, idx) => (
                   <li key={idx}>
                     <span className="font-medium text-foreground">{String(p.name ?? p.address ?? "Location")}</span>
-                    {p.address && p.name ? ` — ${String(p.address)}` : ""}
+                    {p.address && p.name ? ` â€” ${String(p.address)}` : ""}
                   </li>
                 ))}
               </ul>
@@ -351,6 +679,175 @@ function renderOlaMapsToolCards(message: UIMessage) {
           </div>
         );
       }
+    } else {
+      if (toolName === "fleet_planner") {
+        const vehicles = Array.isArray(result.vehicles) ? result.vehicles.filter(isRecord) : [];
+        const totalKm = olaNumber(result.totalDistanceKm);
+        const spills = Array.isArray(result.spillPackageIds)
+          ? result.spillPackageIds.filter((id): id is string => typeof id === "string")
+          : [];
+        const warnings = Array.isArray(output.warnings)
+          ? output.warnings.filter((warning): warning is string => typeof warning === "string")
+          : [];
+        cards.push(
+          <div key={`ola-${i}`} className="mb-3 overflow-hidden rounded-lg border bg-card p-3 text-xs text-card-foreground">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">Fleet Plan</span>
+              <span className="text-right text-muted-foreground">
+                {vehicles.length} vehicle{vehicles.length === 1 ? "" : "s"}
+                {totalKm !== null ? ` Â· ${totalKm.toFixed(2)} km total` : ""}
+              </span>
+            </div>
+            {warnings.length > 0 ? (
+              <ul className="mb-2 space-y-1 rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-muted-foreground">
+                {warnings.slice(0, 3).map((warning, warningIndex) => (
+                  <li key={warningIndex}>{warning}</li>
+                ))}
+              </ul>
+            ) : null}
+            {vehicles.length === 0 ? (
+              <p className="text-muted-foreground">No vehicle assignments were returned.</p>
+            ) : (
+              <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
+                {vehicles.map((vehicle, vehicleIndex) => {
+                  const id = olaText(vehicle.id) ?? `Vehicle ${vehicleIndex + 1}`;
+                  const legs = Array.isArray(vehicle.legs) ? vehicle.legs.filter(isRecord) : [];
+                  const distance = olaNumber(vehicle.distanceMeters);
+                  const capacity = olaNumber(vehicle.capacityKg);
+                  const remaining = olaNumber(vehicle.remainingCapacityKg);
+                  const onDuty = typeof vehicle.onDuty === "boolean" ? vehicle.onDuty : null;
+                  return (
+                    <div key={vehicleIndex} className="rounded border bg-muted/30 px-2.5 py-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                        <span className="font-medium text-foreground">
+                          {id}
+                          {onDuty === false ? (
+                            <span className="ml-1 rounded bg-muted px-1 py-0.5 text-[10px] font-normal text-muted-foreground">off duty</span>
+                          ) : null}
+                        </span>
+                        <span className="text-muted-foreground">
+                          {[
+                            `${legs.length} stop${legs.length === 1 ? "" : "s"}`,
+                            distance === null ? null : `${(distance / 1000).toFixed(2)} km`,
+                            capacity === null ? null : `${capacity.toFixed(0)} kg capacity`,
+                            remaining === null ? null : `${remaining.toFixed(0)} kg left`,
+                          ].filter(Boolean).join(" Â· ")}
+                        </span>
+                      </div>
+                      {legs.length === 0 ? (
+                        <p className="mt-1 text-muted-foreground">No route was assigned to this vehicle.</p>
+                      ) : (
+                        <ol className="mt-1.5 space-y-1">
+                          {legs.map((leg, legIndex) => {
+                            const packageId = olaText(leg.packageId);
+                            const startAddress = olaText(leg.startAddress);
+                            const endAddress = olaText(leg.endAddress);
+                            const legDistance = olaNumber(leg.distanceMeters);
+                            const legDuration = olaNumber(leg.durationSeconds);
+                            return (
+                              <li key={legIndex} className="flex gap-1.5 text-muted-foreground">
+                                <span className="mt-1 size-1.5 shrink-0 rounded-full bg-primary" />
+                                <span>
+                                  <span className="text-foreground">{packageId ?? `Stop ${legIndex + 1}`}</span>
+                                  {startAddress || endAddress
+                                    ? `: ${startAddress ?? "Unknown"} â†’ ${endAddress ?? "Unknown"}`
+                                    : ""}
+                                  {legDistance !== null || legDuration !== null ? (
+                                    <span>
+                                      {" "}Â· {[
+                                        legDistance === null ? null : `${(legDistance / 1000).toFixed(2)} km`,
+                                        legDuration === null ? null : `${Math.round(legDuration / 60)} min`,
+                                      ].filter(Boolean).join(" Â· ")}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {spills.length > 0 ? (
+              <p className="mt-2 text-muted-foreground">
+                Unassigned packages ({spills.length}): {spills.slice(0, 10).join(", ")}
+                {spills.length > 10 ? ` and ${spills.length - 10} more` : ""}
+              </p>
+            ) : null}
+          </div>
+        );
+        continue;
+      }
+
+    if (toolName === "street_view") {
+      const imagePath = olaText(result.imagePath);
+      const safePath = imagePath && imagePath.startsWith("/api/maps/streetview/image?") ? imagePath : null;
+      const latitude = olaNumber(result.latitude);
+      const longitude = olaNumber(result.longitude);
+      cards.push(
+        <div key={`ola-${i}`} className="mb-3 overflow-hidden rounded-lg border bg-card text-card-foreground">
+          <div className="flex items-center justify-between px-3 py-2 text-xs">
+            <span className="font-medium text-foreground">Street View</span>
+            {latitude !== null && longitude !== null ? (
+              <span className="text-muted-foreground">{latitude.toFixed(5)}, {longitude.toFixed(5)}</span>
+            ) : null}
+          </div>
+          {safePath ? (
+            <Image
+              alt="Ola Maps Street View of the requested location"
+              className="h-auto w-full"
+              height={360}
+              src={safePath}
+              unoptimized
+              width={640}
+            />
+          ) : (
+            <p className="px-3 pb-2 text-xs text-muted-foreground">Street View imagery is unavailable for this point.</p>
+          )}
+        </div>
+      );
+      continue;
+    }
+
+    if (toolName === "get_speed_limits") {
+      const limits = Array.isArray(result.speedLimits) ? result.speedLimits.filter(isRecord) : [];
+      const status = olaText(result.status);
+      cards.push(
+        <div key={`ola-${i}`} className="mb-3 overflow-hidden rounded-lg border bg-card p-3 text-xs text-card-foreground">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="font-medium text-foreground">Speed Limits</span>
+            <span className="text-muted-foreground">
+              {status ? `${status} Â· ` : ""}{limits.length} entr{limits.length === 1 ? "y" : "ies"}
+            </span>
+          </div>
+          {limits.length === 0 ? (
+            <p className="text-muted-foreground">No speed limits were returned for these points.</p>
+          ) : (
+            <div className="space-y-1">
+              {limits.slice(0, 8).map((entry, entryIndex) => {
+                const index = olaNumber(entry.originalIndex);
+                const speed = olaNumber(entry.speedLimitKmh);
+                return (
+                  <div key={entryIndex} className="flex justify-between rounded border px-2 py-1">
+                    <span>{index === null ? `Entry ${entryIndex + 1}` : `Point ${index + 1}`}</span>
+                    <span className="text-muted-foreground">{speed === null ? "Unavailable" : `${speed} km/h`}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+      continue;
+    }
+
+    const structured = renderStructuredOlaCard(toolName, result);
+      if (structured) {
+        cards.push(<React.Fragment key={`ola-${i}`}>{structured}</React.Fragment>);
+      }
     }
   }
   return cards.length > 0 ? cards : null;
@@ -358,6 +855,8 @@ function renderOlaMapsToolCards(message: UIMessage) {
 
 type ChatMessagesProps = {
   messages: UIMessage[];
+  senderNames?: Record<string, string>;
+  viewerId?: string;
   status: ChatStatus;
   error?: Error | null;
   onRegenerate?: () => void;
@@ -373,6 +872,8 @@ type ChatMessagesProps = {
  */
 export function ChatMessages({
   messages,
+  senderNames,
+  viewerId,
   status,
   error,
   onRegenerate,
@@ -450,10 +951,13 @@ export function ChatMessages({
           const text = getMessageText(message);
           const isLastAssistant = index === lastAssistantIndex;
           const isEditing = editingId === message.id;
+          const senderId = (message.metadata as { senderUserId?: string } | undefined)?.senderUserId;
+          const senderName = senderId && senderId === viewerId ? "You" : senderId && senderNames?.[senderId] || "Participant";
 
           return (
             <Message key={message.id} from={message.role}>
               <MessageContent>
+                {senderNames && message.role === "user" && <p className="text-xs font-medium">{senderName}</p>}
                 {isEditing ? (
                   <div className="w-full min-w-60 space-y-2">
                     <Textarea
@@ -488,7 +992,7 @@ export function ChatMessages({
                         disabled={!editText.trim() || isSavingEdit}
                         onClick={() => void handleSaveEdit(message.id)}
                       >
-                        {isSavingEdit ? "Saving…" : "Save & Resend"}
+                        {isSavingEdit ? "Savingâ€¦" : "Save & Resend"}
                       </Button>
                     </div>
                   </div>
@@ -501,38 +1005,11 @@ export function ChatMessages({
                           | undefined
                       )?.attachments;
                       if (!msgAttachments?.length) return null;
-                      return (
-                        <div className="mb-2 flex flex-wrap gap-2">
-                          {msgAttachments.map((att) => {
-                            const isImg = att.mimeType.startsWith("image/");
-                            return (
-                              <a
-                                key={att.id}
-                                href={`/api/attachments/${att.id}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="flex max-w-60 items-center gap-2 rounded-lg border border-border/70 bg-background/70 px-2.5 py-1.5 text-xs hover:bg-accent/50"
-                              >
-                                {isImg ? (
-                                  // eslint-disable-next-line @next/next/no-img-element
-                                  <img
-                                    src={`/api/attachments/${att.id}`}
-                                    alt={att.originalName}
-                                    className="size-8 rounded object-cover"
-                                  />
-                                ) : (
-                                  <FileTextIcon className="size-4 shrink-0 text-primary" />
-                                )}
-                                <span className="truncate font-medium">
-                                  {att.originalName}
-                                </span>
-                              </a>
-                            );
-                          })}
-                        </div>
-                      );
+                      return <MessageAttachments attachments={msgAttachments} />;
                     })()}
                     {renderOlaMapsToolCards(message)}
+                    {renderWeatherCurrencyToolCards(message)}
+                    {renderRichToolCards(message)}
                     <MessageResponse>{text}</MessageResponse>
                   </>
                 )}
@@ -654,7 +1131,7 @@ export function ChatMessages({
             </DialogDescription>
           </DialogHeader>
           {loadingVersions ? (
-            <p className="py-4 text-sm text-muted-foreground">Loading versions…</p>
+            <p className="py-4 text-sm text-muted-foreground">Loading versionsâ€¦</p>
           ) : versions.length === 0 ? (
             <p className="py-4 text-sm text-muted-foreground">No historical versions found.</p>
           ) : (
@@ -689,7 +1166,7 @@ export function ChatMessages({
                         disabled={restoringVersionId === v.id}
                         onClick={() => void handleRestore(v.id)}
                       >
-                        {restoringVersionId === v.id ? "Restoring…" : "Restore"}
+                        {restoringVersionId === v.id ? "Restoringâ€¦" : "Restore"}
                       </Button>
                     </div>
                   ) : null}

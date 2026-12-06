@@ -2,7 +2,9 @@
 
 import { requireUser } from "@/features/auth/action/require-user";
 import { prisma } from "@/lib/db";
+import { storage } from "@/lib/storage";
 import { revalidatePath } from "next/cache";
+import { resolveDefaultModel } from "@/features/conversation/utils/default-model";
 
 const MAX_TITLE_LENGTH = 100;
 const MAX_PINNED_CONVERSATIONS = 20;
@@ -75,13 +77,19 @@ export async function getConversation(conversationId: string) {
   return assertOwnsConversation(conversationId, user.id);
 }
 
-/** Lists active (non-archived, non-deleted) conversations for the current user. */
+/** Lists active conversations owned by or shared with the current user. */
 export async function listConversations(): Promise<ConversationListItem[]> {
   const user = await requireUser();
 
   return prisma.conversation.findMany({
-    where: { userId: user.id, isArchived: false, deletedAt: null },
+    where: {
+      isArchived: false,
+      deletedAt: null,
+      OR: [{ userId: user.id }, { members: { some: { userId: user.id, removedAt: null } } }],
+    },
     orderBy: [{ isPinned: "desc" }, { lastMessageAt: "desc" }],
+    // 5.10: cap payload; the sidebar renders the most recent history.
+    take: 500,
     select: conversationSelect,
   });
 }
@@ -95,6 +103,7 @@ export async function listArchivedConversations(): Promise<
   return prisma.conversation.findMany({
     where: { userId: user.id, isArchived: true, deletedAt: null },
     orderBy: [{ archivedAt: "desc" }, { lastMessageAt: "desc" }],
+    take: 500,
     select: conversationSelect,
   });
 }
@@ -108,6 +117,7 @@ export async function listTrashConversations(): Promise<
   return prisma.conversation.findMany({
     where: { userId: user.id, deletedAt: { not: null } },
     orderBy: [{ deletedAt: "desc" }],
+    take: 500,
     select: conversationSelect,
   });
 }
@@ -155,6 +165,7 @@ export async function createConversation(title = "New Chat") {
     data: {
       userId: user.id,
       title: normalized,
+      model: resolveDefaultModel(user.defaultModel),
     },
   });
 }
@@ -241,14 +252,18 @@ export async function deleteConversation(conversationId: string) {
   const user = await requireUser();
   await assertOwnsConversation(conversationId, user.id);
 
-  await prisma.conversation.update({
-    where: { id: conversationId },
-    data: {
-      deletedAt: new Date(),
-      isPinned: false,
-      pinnedAt: null,
-    },
-  });
+  const now = new Date();
+  await prisma.$transaction([
+    prisma.conversation.update({
+      where: { id: conversationId },
+      data: { deletedAt: now, isPinned: false, pinnedAt: null },
+    }),
+    // Revoke any active shares when source conversation is soft-deleted.
+    prisma.conversationShare.updateMany({
+      where: { conversationId, revokedAt: null },
+      data: { revokedAt: now },
+    }),
+  ]);
 
   revalidatePath("/");
   return { id: conversationId };
@@ -282,9 +297,20 @@ export async function permanentlyDeleteConversation(conversationId: string) {
     includeDeleted: true,
   });
 
+  // 5.4: collect stored object keys BEFORE cascade-deleting DB rows.
+  const attachments = await prisma.attachment.findMany({
+    where: { conversationId, ownerId: user.id },
+    select: { storageKey: true },
+  });
+
   await prisma.conversation.delete({
     where: { id: conversationId },
   });
+
+  // Delete underlying stored objects best-effort so no orphaned files remain.
+  await Promise.all(
+    attachments.map((a) => storage.deleteObject(a.storageKey).catch(() => {}))
+  );
 
   revalidatePath("/");
   return { id: conversationId };

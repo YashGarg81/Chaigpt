@@ -4,6 +4,7 @@ import { prisma } from "@/lib/db";
 import { requireUser } from "@/features/auth/action/require-user";
 
 export interface DashboardSummary {
+  isAdmin: boolean;
   profile: {
     firstName: string | null;
     lastName: string | null;
@@ -84,7 +85,13 @@ export async function getDashboardSummary(): Promise<DashboardSummary> {
     modelMap.set(key, (modelMap.get(key) ?? 0) + g._count._all);
   }
 
+  const adminIds = (process.env.ADMIN_USER_IDS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   return {
+    isAdmin: adminIds.includes(user.id),
     profile: {
       firstName: user.firstName,
       lastName: user.lastName,

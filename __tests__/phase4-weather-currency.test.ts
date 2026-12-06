@@ -145,12 +145,18 @@ describe("Phase 4-W: Weather Geocoding, WMO Codes & Currency Formatting", () => 
       matches: [],
       ambiguous: false,
     });
+    expect(normalizeOpenMeteoGeocodingResponse({ generationtime_ms: 0.1 }, "Nowhere")).toEqual({
+      query: "Nowhere",
+      matches: [],
+      ambiguous: false,
+    });
   });
 
   it("rejects malformed geocoding envelopes and invalid location fields", () => {
     for (const response of [
       null,
       {},
+      { generationtime_ms: 0.1, error: true },
       { results: null },
       { results: [{}] },
       {

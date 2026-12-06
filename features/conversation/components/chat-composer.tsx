@@ -3,10 +3,13 @@
 import * as React from "react";
 import {
   ArrowUpIcon,
+  BrainIcon,
   FileTextIcon,
   ImageIcon,
   MicIcon,
   PaperclipIcon,
+  RefreshCwIcon,
+  SlidersHorizontalIcon,
   SquareIcon,
   XIcon,
 } from "lucide-react";
@@ -45,6 +48,8 @@ export type PendingAttachment = {
   status: "uploading" | "ready" | "error";
   error?: string;
   previewUrl?: string;
+  /** W4: kept so a failed upload can be retried without re-picking the file. */
+  file?: File;
 };
 
 export type SentAttachmentMeta = {
@@ -70,11 +75,19 @@ type ChatComposerProps = {
     attachmentsMeta: SentAttachmentMeta[]
   ) => Promise<void | false | string> | void | false | string;
   onStop?: () => void;
+  onActivity?: () => void;
+  allowPrivateInputs?: boolean;
   isSending?: boolean;
   lastAssistantText?: string;
   placeholder?: string;
   className?: string;
   autoFocus?: boolean;
+  deepResearchEnabled?: boolean;
+  onDeepResearchToggle?: () => void;
+  deepResearchDepth?: "quick" | "standard" | "deep";
+  onDeepResearchDepthChange?: (depth: "quick" | "standard" | "deep") => void;
+  activeModel?: string;
+  onOpenModelControls?: () => void;
 };
 
 function formatBytes(bytes: number) {
@@ -91,11 +104,19 @@ export function ChatComposer({
   conversationId,
   onSend,
   onStop,
+  onActivity,
+  allowPrivateInputs = true,
   isSending = false,
   lastAssistantText,
   placeholder = "Message ChaiGPT…",
   className,
   autoFocus = false,
+  deepResearchEnabled = false,
+  onDeepResearchToggle,
+  deepResearchDepth = "standard",
+  onDeepResearchDepthChange,
+  activeModel,
+  onOpenModelControls,
 }: ChatComposerProps) {
   const [value, setValue] = React.useState("");
   const [attachments, setAttachments] = React.useState<PendingAttachment[]>([]);
@@ -121,7 +142,66 @@ export function ChatComposer({
     }
   }, [autoFocus]);
 
+  async function uploadOne(file: File, localId: string) {
+    if (!conversationId) return;
+
+    setAttachments((prev) =>
+      prev.map((a) =>
+        a.localId === localId
+          ? { ...a, status: "uploading", error: undefined }
+          : a
+      )
+    );
+
+    try {
+      const form = new FormData();
+      form.append("conversationId", conversationId);
+      form.append("file", file);
+
+      const res = await fetch("/api/attachments/upload", {
+        method: "POST",
+        body: form,
+      });
+      const data = (await res.json()) as {
+        id?: string;
+        mimeType?: string;
+        error?: string;
+      };
+
+      if (!res.ok || !data.id) {
+        throw new Error(data.error || "Upload failed");
+      }
+
+      setAttachments((prev) =>
+        prev.map((a) =>
+          a.localId === localId
+            ? {
+                ...a,
+                id: data.id,
+                mimeType: data.mimeType || a.mimeType,
+                status: "ready",
+                error: undefined,
+              }
+            : a
+        )
+      );
+    } catch (err) {
+      setAttachments((prev) =>
+        prev.map((a) =>
+          a.localId === localId
+            ? {
+                ...a,
+                status: "error",
+                error: err instanceof Error ? err.message : "Upload failed",
+              }
+            : a
+        )
+      );
+    }
+  }
+
   async function uploadFiles(files: FileList | File[]) {
+    if (!allowPrivateInputs) return;
     if (!conversationId) return;
     const list = Array.from(files).slice(0, 5 - attachments.length);
 
@@ -139,54 +219,19 @@ export function ChatComposer({
           mimeType: file.type,
           status: "uploading",
           previewUrl,
+          file,
         },
       ]);
 
-      try {
-        const form = new FormData();
-        form.append("conversationId", conversationId);
-        form.append("file", file);
-
-        const res = await fetch("/api/attachments/upload", {
-          method: "POST",
-          body: form,
-        });
-        const data = (await res.json()) as {
-          id?: string;
-          mimeType?: string;
-          error?: string;
-        };
-
-        if (!res.ok || !data.id) {
-          throw new Error(data.error || "Upload failed");
-        }
-
-        setAttachments((prev) =>
-          prev.map((a) =>
-            a.localId === localId
-              ? {
-                  ...a,
-                  id: data.id,
-                  mimeType: data.mimeType || a.mimeType,
-                  status: "ready",
-                }
-              : a
-          )
-        );
-      } catch (err) {
-        setAttachments((prev) =>
-          prev.map((a) =>
-            a.localId === localId
-              ? {
-                  ...a,
-                  status: "error",
-                  error: err instanceof Error ? err.message : "Upload failed",
-                }
-              : a
-          )
-        );
-      }
+      await uploadOne(file, localId);
     }
+  }
+
+  /** W4: retries a failed upload in place. Server-side checksum dedupe keeps
+   * retries from creating duplicate attachments. */
+  function retryAttachment(item: PendingAttachment) {
+    if (!item.file) return;
+    void uploadOne(item.file, item.localId);
   }
 
   function removeAttachment(item: PendingAttachment) {
@@ -239,7 +284,7 @@ export function ChatComposer({
     attachmentsMeta: SentAttachmentMeta[],
     clearComposer: boolean
   ) {
-    if (!requestsCurrentLocation(content)) {
+    if (!allowPrivateInputs || !requestsCurrentLocation(content)) {
       return submitMessage(
         content,
         attachmentIds,
@@ -354,7 +399,7 @@ export function ChatComposer({
         }
       }}
       className={cn(
-        "mx-auto w-full max-w-[880px] px-5 pb-4 md:px-8",
+        "mx-auto w-full max-w-[920px] px-4 pb-4 md:px-8",
         className
       )}
     >
@@ -403,14 +448,27 @@ export function ChatComposer({
               {att.status === "uploading" ? (
                 <Spinner className="size-3.5" />
               ) : (
-                <button
-                  type="button"
-                  onClick={() => removeAttachment(att)}
-                  aria-label={`Remove ${att.name}`}
-                  className="rounded p-0.5 text-muted-foreground hover:text-foreground"
-                >
-                  <XIcon className="size-3.5" />
-                </button>
+                <>
+                  {att.status === "error" && att.file ? (
+                    <button
+                      type="button"
+                      onClick={() => retryAttachment(att)}
+                      aria-label={`Retry ${att.name}`}
+                      title="Retry upload"
+                      className="rounded p-0.5 text-primary hover:text-primary/80"
+                    >
+                      <RefreshCwIcon className="size-3.5" />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(att)}
+                    aria-label={`Remove ${att.name}`}
+                    className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+                  >
+                    <XIcon className="size-3.5" />
+                  </button>
+                </>
               )}
             </div>
           ))}
@@ -433,23 +491,24 @@ export function ChatComposer({
 
       <InputGroup
         className={cn(
-          "h-auto min-h-14 rounded-3xl border-border/80 bg-background shadow-sm transition-shadow focus-within:ring-2 focus-within:ring-ring/40 dark:bg-input/40",
+          "h-auto min-h-14 rounded-3xl border-border/80 bg-card shadow-[var(--shadow-soft)] transition-[box-shadow,border-color] focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-ring/30",
           isDragging && "ring-2 ring-primary"
         )}
       >
-        {conversationId ? (
-          <InputGroupAddon align="inline-start" className="self-end pb-2 pl-2">
+        {onDeepResearchToggle ? (
+            <InputGroupAddon align="inline-start" className="absolute bottom-2 left-3 z-10 !m-0 p-0">
             <InputGroupButton
               type="button"
               size="icon-sm"
               variant="ghost"
-              disabled={isSending || attachments.length >= 5}
-              onClick={() => fileInputRef.current?.click()}
-              className="size-9 rounded-full"
-              aria-label="Attach files"
-              title="Attach files (PDF, DOCX, TXT, CSV, PNG, JPG, WEBP)"
+              onClick={onDeepResearchToggle}
+              className={cn("h-10 min-w-10 gap-2 rounded-full px-3.5 text-sm font-medium", deepResearchEnabled && "bg-primary/10 text-primary")}
+              aria-pressed={deepResearchEnabled}
+              aria-label={`Think${deepResearchEnabled ? " enabled" : " disabled"}`}
+              title="Toggle Think mode"
             >
-              <PaperclipIcon className="size-4" />
+              <BrainIcon className="size-4" />
+              <span className="hidden sm:inline">Think</span>
             </InputGroupButton>
           </InputGroupAddon>
         ) : null}
@@ -461,15 +520,44 @@ export function ChatComposer({
           value={value}
           onChange={(event) => {
             setValue(event.target.value);
+            onActivity?.();
             setSubmitError(null);
           }}
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
           aria-label="Message input"
           rows={1}
-          className="max-h-48 min-h-12 py-3.5 pl-3 text-[15px] leading-relaxed"
+          className="min-w-0 max-h-48 min-h-12 py-3.5 pl-28 text-[15px] leading-relaxed"
         />
         <InputGroupAddon align="inline-end" className="self-end pr-2 pb-2">
+          {conversationId && allowPrivateInputs ? (
+            <InputGroupButton
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              disabled={isSending || attachments.length >= 5}
+              onClick={() => fileInputRef.current?.click()}
+              className="size-9 rounded-full"
+              aria-label="Attach files"
+              title="Attach files"
+            >
+              <PaperclipIcon className="size-4" />
+            </InputGroupButton>
+          ) : null}
+          {onOpenModelControls ? (
+            <InputGroupButton
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              onClick={onOpenModelControls}
+              className="size-9 rounded-full"
+              aria-label={`Change AI model${activeModel ? `, current model ${activeModel}` : ""}`}
+              title={activeModel ? `Change AI model (${activeModel})` : "Change AI model"}
+            >
+              <SlidersHorizontalIcon className="size-4" />
+              <span className="hidden max-w-28 truncate sm:inline">{activeModel ?? "Model"}</span>
+            </InputGroupButton>
+          ) : null}
           <InputGroupButton
             type="button"
             size="icon-sm"
@@ -507,6 +595,12 @@ export function ChatComposer({
           )}
         </InputGroupAddon>
       </InputGroup>
+      {deepResearchEnabled ? (
+        <div className="mt-2 flex items-center justify-center gap-2 text-xs">
+          <span className="text-primary">Think enabled</span>
+          <select value={deepResearchDepth} onChange={(e) => onDeepResearchDepthChange?.(e.target.value as "quick" | "standard" | "deep")} className="rounded border bg-background px-2 py-1" aria-label="Deep Search depth"><option value="quick">Quick</option><option value="standard">Standard</option><option value="deep">Deep</option></select>
+        </div>
+      ) : null}
       <p className="mt-2 text-center text-xs text-muted-foreground">
         ChaiGPT can make mistakes. Check important info.
       </p>

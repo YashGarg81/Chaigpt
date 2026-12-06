@@ -21,6 +21,8 @@ interface ThemeProviderProps {
   disableTransitionOnChange?: boolean
 }
 
+const THEME_STORAGE_KEY = "theme"
+
 function subscribeSystemTheme(callback: () => void) {
   const mql = window.matchMedia("(prefers-color-scheme: dark)")
   mql.addEventListener("change", callback)
@@ -33,6 +35,21 @@ function getSystemTheme(): ResolvedTheme {
 
 function getServerSystemTheme(): ResolvedTheme {
   return "light"
+}
+
+function isValidTheme(value: unknown): value is Theme {
+  return value === "light" || value === "dark" || value === "system"
+}
+
+/** Reads the persisted theme synchronously (client only); SSR-safe. */
+function readStoredTheme(fallback: Theme): Theme {
+  if (typeof window === "undefined") return fallback
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY)
+    return isValidTheme(stored) ? stored : fallback
+  } catch {
+    return fallback
+  }
 }
 
 function applyThemeClass(resolved: ResolvedTheme, disableTransitionOnChange?: boolean) {
@@ -60,7 +77,15 @@ function applyThemeClass(resolved: ResolvedTheme, disableTransitionOnChange?: bo
 }
 
 /**
- * React 19-safe theme provider for light/dark/system theme switching without inline client `<script>` tags.
+ * SSR-safe theme provider.
+ *
+ * No-flash strategy:
+ * 1. A tiny pre-paint inline script (see app/layout.tsx) applies the correct
+ *    `light`/`dark` class + `colorScheme` on `<html>` before the browser paints.
+ * 2. Persisted theme is read synchronously for initial client state (no
+ *    setState-in-effect), matching that pre-paint class.
+ * 3. `useEffect` applies the class after render and keeps `system` in sync;
+ *    because initial state is already correct there's no transitional flash.
  */
 export function ThemeProvider({
   children,
@@ -68,21 +93,13 @@ export function ThemeProvider({
   enableSystem = true,
   disableTransitionOnChange = false,
 }: ThemeProviderProps) {
-  const [theme, setThemeState] = React.useState<Theme>(defaultTheme)
+  // Lazy initializer reads localStorage on first client render (SSR uses fallback).
+  const [theme, setThemeState] = React.useState<Theme>(() => readStoredTheme(defaultTheme))
   const systemTheme = React.useSyncExternalStore(
     subscribeSystemTheme,
     getSystemTheme,
     getServerSystemTheme
   )
-
-  React.useEffect(() => {
-    const stored = window.localStorage.getItem("theme") as Theme | null
-    const initial: Theme =
-      stored === "light" || stored === "dark" || stored === "system" ? stored : defaultTheme
-    if (initial !== defaultTheme) {
-      queueMicrotask(() => setThemeState(initial))
-    }
-  }, [defaultTheme])
 
   const resolvedTheme: ResolvedTheme =
     theme === "system" ? (enableSystem ? systemTheme : "light") : theme
@@ -93,7 +110,11 @@ export function ThemeProvider({
 
   const setTheme = React.useCallback((next: Theme) => {
     setThemeState(next)
-    window.localStorage.setItem("theme", next)
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next)
+    } catch {
+      // ignore storage errors (private mode, etc.)
+    }
   }, [])
 
   const value = React.useMemo(
@@ -114,3 +135,6 @@ export function useTheme(): ThemeContextValue {
   }
   return ctx
 }
+
+/** Storage key + default for the pre-paint theme script. */
+export { THEME_STORAGE_KEY }

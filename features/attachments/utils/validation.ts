@@ -4,6 +4,11 @@ export const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
 export const MAX_FILES_PER_MESSAGE = 5;
 export const MAX_COMBINED_BYTES_PER_MESSAGE = 50 * 1024 * 1024; // 50 MB
 
+// W4: aggregate per-conversation ceilings so abandoned composer uploads and
+// long threads cannot grow attachment storage without bound.
+export const MAX_ATTACHMENTS_PER_CONVERSATION = 50;
+export const MAX_CONVERSATION_ATTACHMENT_BYTES = 200 * 1024 * 1024; // 200 MB
+
 export const ALLOWED_MIME_TYPES = new Set([
   "application/pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -29,6 +34,32 @@ export function isImageMime(mimeType: string): boolean {
   return mimeType === "image/png" || mimeType === "image/jpeg" || mimeType === "image/webp";
 }
 
+/**
+ * W4: aggregate conversation ceiling. Returns a human-readable reason when the
+ * next upload would breach it, or null when it fits.
+ */
+export function getConversationLimitViolation(
+  existingCount: number,
+  existingBytes: number,
+  incomingBytes: number
+): string | null {
+  const count = Number.isFinite(existingCount) ? existingCount : 0;
+  const bytes = Number.isFinite(existingBytes) ? Math.max(0, existingBytes) : 0;
+  const incoming = Number.isFinite(incomingBytes)
+    ? Math.max(0, incomingBytes)
+    : 0;
+
+  if (count + 1 > MAX_ATTACHMENTS_PER_CONVERSATION) {
+    return `This conversation cannot hold more than ${MAX_ATTACHMENTS_PER_CONVERSATION} attachments`;
+  }
+  if (bytes + incoming > MAX_CONVERSATION_ATTACHMENT_BYTES) {
+    return `This conversation cannot hold more than ${Math.round(
+      MAX_CONVERSATION_ATTACHMENT_BYTES / (1024 * 1024)
+    )} MB of attachments`;
+  }
+  return null;
+}
+
 export function exceedsCombinedAttachmentLimit(
   sizes: number[]
 ): boolean {
@@ -51,6 +82,17 @@ export function sanitizeOriginalFilename(rawName: string): string {
   }
   return cleaned.slice(0, 180);
 }
+
+/** Signatures that must never appear behind a plain-text extension. */
+const TEXT_EXTENSION_BINARY_SIGNATURES = [
+  "%PDF-",
+  "PK\u0003\u0004",
+  "GIF87a",
+  "GIF89a",
+  "RIFF",
+  "\u0089PNG",
+  "\u00ff\u00d8\u00ff",
+];
 
 /** Validates file magic bytes against the expected MIME type. */
 export function validateMagicBytes(buffer: Buffer, mimeType: string): boolean {
@@ -86,7 +128,12 @@ export function validateMagicBytes(buffer: Buffer, mimeType: string): boolean {
     case "text/csv": {
       // Reject binary / null-byte payloads masquerading as text
       const sample = buffer.subarray(0, Math.min(buffer.length, 4096));
-      return !sample.includes(0x00);
+      if (sample.includes(0x00)) return false;
+      // W4: a text extension must not carry another format's binary signature
+      // (e.g. a real PDF renamed to .csv), which would otherwise pass the
+      // null-byte check because those formats are ASCII until the binary body.
+      const head = buffer.subarray(0, 8).toString("latin1");
+      return !TEXT_EXTENSION_BINARY_SIGNATURES.some((sig) => head.startsWith(sig));
     }
     default:
       return false;

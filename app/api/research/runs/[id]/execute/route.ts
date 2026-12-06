@@ -1,0 +1,5 @@
+import { auth } from "@clerk/nextjs/server";
+import { requireUser } from "@/features/auth/action/require-user";
+import { executeResearchRun } from "@/features/research/pipeline";
+import { prisma } from "@/lib/db";
+export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) { await auth.protect(); const user = await requireUser(); const { id } = await params; const run = await prisma.researchRun.findFirst({ where: { id, userId: user.id } }); if (!run) return Response.json({ error: "Not found" }, { status: 404 }); try { const report = await executeResearchRun(id, { userId: user.id, conversationId: run.conversationId ?? undefined, requestId: crypto.randomUUID(), signal: req.signal }); return Response.json({ report }); } catch (error) { await prisma.researchRun.updateMany({ where: { id, userId: user.id }, data: { status: "failed", error: error instanceof Error ? error.message : "Research failed" } }); return Response.json({ error: "Research failed" }, { status: 502 }); } }

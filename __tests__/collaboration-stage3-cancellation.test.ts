@@ -1,0 +1,17 @@
+import { describe, expect, test } from "bun:test";
+import type { Redis } from "@upstash/redis";
+import { canSendMessage } from "../features/collaboration/roles";
+import { cancelGeneration, readCancellationEvents, registerLocalGeneration, abortLocalGeneration, unregisterLocalGeneration, CANCEL_GENERATION_LUA } from "../features/collaboration/generation";
+
+const event = { id: "g1", conversationId: "c1", cancelledAt: "now" };
+const redis = (overrides: Record<string, unknown> = {}) => ({ eval: async () => 1, lrange: async () => [], ...overrides }) as unknown as Redis;
+
+describe("Stage 3 shared cancellation (mocked Redis/provider; no HTTP or real provider)", () => {
+  test("owner and editor may cancel; viewer/non-member may not", () => { expect(canSendMessage("OWNER")).toBe(true); expect(canSendMessage("EDITOR")).toBe(true); expect(canSendMessage("VIEWER")).toBe(false); expect(canSendMessage(null)).toBe(false); });
+  test("atomic Lua verifies current lock, stored token, exact IDs, active state, and persists event", () => { expect(CANCEL_GENERATION_LUA).toContain("redis.call('get', KEYS[1]) ~= ARGV[1]"); expect(CANCEL_GENERATION_LUA).toContain("generation['lockToken'] ~= ARGV[1]"); expect(CANCEL_GENERATION_LUA).toContain("generation['conversationId'] ~= ARGV[2]"); expect(CANCEL_GENERATION_LUA).toContain("generation['id'] ~= ARGV[3]"); expect(CANCEL_GENERATION_LUA).toContain("generation['state'] ~= 'active'"); expect(CANCEL_GENERATION_LUA).toContain("redis.call('rpush', KEYS[4]"); });
+  test("cancellation requires lock token and targets exact conversation/generation keys", async () => { const calls: Array<[string, string[], unknown[]]> = []; const db = redis({ eval: async (...args: unknown[]) => { calls.push(args as [string, string[], unknown[]]); return 1; } }); expect(await cancelGeneration(db, { id: "g1", conversationId: "c1", lockKey: "chat:lock:c1", lockToken: "token" })).toBe(1); expect(calls[0][1]).toEqual(["chat:lock:c1", "chat:generation:g1", "chat:cancel:g1", "chat:cancel-events:c1"]); expect(calls[0][2][0]).toBe("token"); expect(await cancelGeneration(db, { id: "g1", conversationId: "c1", lockKey: "chat:lock:c1" })).toBe(0); });
+  test("cross-conversation cancellation event is not recovered", async () => { const db = redis({ lrange: async () => [JSON.stringify(event), JSON.stringify({ ...event, id: "other", conversationId: "c2" })] }); expect(await readCancellationEvents(db, "c1")).toEqual([event]); });
+  test("durable SSE cancellation events can be recovered after reconnect", async () => { expect(await readCancellationEvents(redis({ lrange: async () => [JSON.stringify(event)] }), "c1")).toEqual([event]); });
+  test("actual AbortController is propagated only for exact conversation/generation", () => { const controller = new AbortController(); registerLocalGeneration("g1", "c1", controller); expect(abortLocalGeneration("g1", "c2")).toBe(false); expect(controller.signal.aborted).toBe(false); expect(abortLocalGeneration("g1", "c1")).toBe(true); expect(controller.signal.aborted).toBe(true); unregisterLocalGeneration("g1"); expect(abortLocalGeneration("g1", "c1")).toBe(false); });
+  test("wrong generation ID cannot abort another generation", () => { const controller = new AbortController(); registerLocalGeneration("g1", "c1", controller); expect(abortLocalGeneration("wrong", "c1")).toBe(false); expect(controller.signal.aborted).toBe(false); unregisterLocalGeneration("g1"); });
+});

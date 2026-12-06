@@ -9,12 +9,19 @@ import {
 } from "@/features/usage/services/usage-service";
 import { prisma } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { readBoundedJson, RequestBodyTooLargeError } from "@/lib/request-body";
 
 export async function POST(req: Request) {
   await auth.protect();
   const user = await requireUser();
 
   const rate = await checkRateLimit(`audio:translate:${user.id}`, 15, 60_000);
+  if (rate.unavailable) {
+    return Response.json(
+      { error: "Translation service temporarily unavailable." },
+      { status: 503, headers: { "Retry-After": String(rate.retryAfterSeconds) } }
+    );
+  }
   if (!rate.allowed) {
     return Response.json(
       { error: "Too many translation requests." },
@@ -24,17 +31,27 @@ export async function POST(req: Request) {
 
   let body: { recordingId?: string; transcriptId?: string; targetLanguage?: string };
   try {
-    body = (await req.json()) as {
+    body = (await readBoundedJson(req, 16 * 1024)) as {
       recordingId?: string;
       transcriptId?: string;
       targetLanguage?: string;
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return Response.json({ error: "Request body too large" }, { status: 413 });
+    }
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
   if (!body.recordingId || !body.targetLanguage?.trim()) {
     return Response.json({ error: "recordingId and targetLanguage are required" }, { status: 400 });
+  }
+  // M5: bound + type-check targetLanguage; validate ids are strings
+  if (body.targetLanguage.trim().length > 100) {
+    return Response.json({ error: "targetLanguage too long" }, { status: 413 });
+  }
+  if (typeof body.recordingId !== "string" || (body.transcriptId !== undefined && typeof body.transcriptId !== "string")) {
+    return Response.json({ error: "Invalid recordingId or transcriptId" }, { status: 400 });
   }
 
   const recording = await prisma.audioRecording.findFirst({
@@ -42,6 +59,7 @@ export async function POST(req: Request) {
     include: {
       transcripts: {
         where: body.transcriptId ? { id: body.transcriptId } : { isOriginal: true },
+        orderBy: { createdAt: "desc" },
         take: 1,
       },
     },
@@ -78,7 +96,7 @@ export async function POST(req: Request) {
       inputTokens: usage?.inputTokens ?? 0,
       outputTokens: usage?.outputTokens ?? 0,
       isEstimated: !usage?.inputTokens,
-    });
+    }).catch(() => {});
 
     const translation = await prisma.audioTranslation.create({
       data: {

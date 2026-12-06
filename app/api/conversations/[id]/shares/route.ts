@@ -2,11 +2,13 @@ import { auth } from "@clerk/nextjs/server";
 import { requireUser } from "@/features/auth/action/require-user";
 import { prisma } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { readBoundedJson, RequestBodyTooLargeError } from "@/lib/request-body";
 import {
   generateShareToken,
   hashSharePassword,
   hashShareToken,
 } from "@/features/share/utils/tokens";
+import { encryptIntegrationToken } from "@/lib/crypto/integration-tokens";
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -54,6 +56,12 @@ export async function POST(req: Request, context: RouteContext) {
   const { id } = await context.params;
 
   const rate = await checkRateLimit(`share:create:${user.id}`, 20, 60_000);
+  if (rate.unavailable) {
+    return Response.json(
+      { error: "Sharing service temporarily unavailable." },
+      { status: 503, headers: { "Retry-After": String(rate.retryAfterSeconds) } }
+    );
+  }
   if (!rate.allowed) {
     return Response.json(
       { error: "Too many share requests. Please slow down." },
@@ -63,9 +71,16 @@ export async function POST(req: Request, context: RouteContext) {
 
   let body: unknown;
   try {
-    body = await req.json();
-  } catch {
+    body = await readBoundedJson(req, 16 * 1024);
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return Response.json({ error: "Request body too large" }, { status: 413 });
+    }
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return Response.json({ error: "Request body must be a JSON object" }, { status: 400 });
   }
 
   const {
@@ -75,7 +90,7 @@ export async function POST(req: Request, context: RouteContext) {
     showTitle = true,
     expiresInHours,
     password,
-  } = (body ?? {}) as {
+  } = body as {
     branchId?: string | null;
     includeTimestamps?: boolean;
     includeAttachments?: boolean;
@@ -83,6 +98,31 @@ export async function POST(req: Request, context: RouteContext) {
     expiresInHours?: number | null;
     password?: string | null;
   };
+
+  // Reject type-confused input early: `Boolean("false")` would otherwise
+  // silently enable options the caller tried to disable.
+  if (
+    (branchId !== undefined && branchId !== null && typeof branchId !== "string") ||
+    typeof includeTimestamps !== "boolean" ||
+    typeof includeAttachments !== "boolean" ||
+    typeof showTitle !== "boolean" ||
+    (password !== undefined && password !== null && typeof password !== "string")
+  ) {
+    return Response.json({ error: "Invalid share options" }, { status: 400 });
+  }
+  if (
+    expiresInHours !== undefined &&
+    expiresInHours !== null &&
+    (typeof expiresInHours !== "number" ||
+      !Number.isFinite(expiresInHours) ||
+      expiresInHours <= 0 ||
+      expiresInHours > 8_760)
+  ) {
+    return Response.json(
+      { error: "expiresInHours must be between 1 and 8760" },
+      { status: 400 }
+    );
+  }
 
   const conversation = await prisma.conversation.findFirst({
     where: { id, userId: user.id, deletedAt: null },
@@ -95,11 +135,23 @@ export async function POST(req: Request, context: RouteContext) {
   const targetBranchId =
     branchId !== undefined ? branchId : conversation.activeBranchId;
 
+  // 5.7: validate the branch id belongs to THIS conversation before snapshot.
+  if (targetBranchId !== null) {
+    const branch = await prisma.conversationBranch.findFirst({
+      where: { id: targetBranchId, conversationId: id },
+      select: { id: true },
+    });
+    if (!branch) {
+      return Response.json({ error: "Branch not found for this conversation" }, { status: 400 });
+    }
+  }
+
   const rows = await prisma.message.findMany({
     where: {
       conversationId: id,
       branchId: targetBranchId,
       supersededAt: null,
+      role: { in: ["USER", "ASSISTANT"] }, // strict shareable allowlist; never SYSTEM/TOOL
     },
     orderBy: { createdAt: "asc" },
   });
@@ -135,7 +187,7 @@ export async function POST(req: Request, context: RouteContext) {
     branchId: targetBranchId || "main",
     messages: rows.map((r) => ({
       id: r.id,
-      role: r.role === "ASSISTANT" ? "assistant" : "user",
+      role: r.role === "ASSISTANT" ? "assistant" : "user", // only USER/ASSISTANT present; no system/tool collapse
       content: r.content,
       ...(includeTimestamps ? { createdAt: r.createdAt.toISOString() } : {}),
       ...(includeAttachments && attByMsg.has(r.id)
@@ -156,10 +208,16 @@ export async function POST(req: Request, context: RouteContext) {
     typeof expiresInHours === "number" && expiresInHours > 0
       ? new Date(Date.now() + expiresInHours * 3600_000)
       : null;
+  // 5.7: bound share-password length before synchronous hashing.
+  if (typeof password === "string" && password.length > 256) {
+    return Response.json({ error: "Password too long" }, { status: 400 });
+  }
   const passwordHash =
     typeof password === "string" && password.trim().length > 0
       ? hashSharePassword(password.trim())
       : null;
+  let encryptedToken: ReturnType<typeof encryptIntegrationToken> | null = null;
+  try { encryptedToken = encryptIntegrationToken(rawToken); } catch { /* legacy hash-only mode */ }
 
   const created = await prisma.conversationShare.create({
     data: {
@@ -167,11 +225,12 @@ export async function POST(req: Request, context: RouteContext) {
       userId: user.id,
       branchId: targetBranchId || "main",
       tokenHash,
+      ...(encryptedToken ? { encryptedToken: encryptedToken.encrypted, tokenIv: encryptedToken.iv, tokenAuthTag: encryptedToken.authTag, tokenKeyVersion: encryptedToken.keyVersion } : {}),
       title: conversation.title,
       snapshotJson,
-      includeTimestamps: Boolean(includeTimestamps),
-      includeAttachments: Boolean(includeAttachments),
-      showTitle: Boolean(showTitle),
+      includeTimestamps,
+      includeAttachments,
+      showTitle,
       passwordHash,
       expiresAt,
     },

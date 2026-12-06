@@ -21,7 +21,7 @@ export function ChatControlsDialog({
   onClose,
   onSaved,
 }: ChatControlsDialogProps) {
-  const [model, setModel] = useState<string>("openrouter/free");
+  const [model, setModel] = useState<string>(SUPPORTED_CHAT_MODELS[0].id);
   const [systemPrompt, setSystemPrompt] = useState<string>("");
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -49,7 +49,8 @@ export function ChatControlsDialog({
         if (!res.ok || cancelled) return;
         const data = await res.json();
         if (!cancelled) {
-          setModel(data.model || "openrouter/free");
+          const isSupported = SUPPORTED_CHAT_MODELS.some((m) => m.id === data.model);
+          setModel(isSupported ? data.model : SUPPORTED_CHAT_MODELS[0].id);
           setSystemPrompt(data.systemPrompt || "");
         }
       } catch {

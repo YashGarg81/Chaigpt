@@ -9,6 +9,7 @@ import {
 } from "@/features/usage/services/usage-service";
 import { prisma } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { readBoundedJson, RequestBodyTooLargeError } from "@/lib/request-body";
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -26,6 +27,12 @@ export async function POST(req: Request, context: RouteContext) {
   const { id } = await context.params;
 
   const rate = await checkRateLimit(`audio:summarize:${user.id}`, 15, 60_000);
+  if (rate.unavailable) {
+    return Response.json(
+      { error: "Summarization service temporarily unavailable." },
+      { status: 503, headers: { "Retry-After": String(rate.retryAfterSeconds) } }
+    );
+  }
   if (!rate.allowed) {
     return Response.json(
       { error: "Too many summarization requests." },
@@ -35,8 +42,11 @@ export async function POST(req: Request, context: RouteContext) {
 
   let body: { analysisType?: string };
   try {
-    body = (await req.json()) as { analysisType?: string };
-  } catch {
+    body = (await readBoundedJson(req, 16 * 1024)) as { analysisType?: string };
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return Response.json({ error: "Request body too large" }, { status: 413 });
+    }
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
@@ -47,7 +57,7 @@ export async function POST(req: Request, context: RouteContext) {
 
   const recording = await prisma.audioRecording.findFirst({
     where: { id, userId: user.id },
-    include: { transcripts: { where: { isOriginal: true }, take: 1 } },
+    include: { transcripts: { where: { isOriginal: true }, orderBy: { createdAt: "desc" }, take: 1 } },
   });
   const transcript = recording?.transcripts[0];
   if (!recording || !transcript) {
@@ -85,7 +95,7 @@ export async function POST(req: Request, context: RouteContext) {
       inputTokens: usage?.inputTokens ?? 0,
       outputTokens: usage?.outputTokens ?? 0,
       isEstimated: !usage?.inputTokens,
-    });
+    }).catch(() => {});
 
     const analysis = await prisma.audioAnalysis.create({
       data: { recordingId: recording.id, analysisType, content },

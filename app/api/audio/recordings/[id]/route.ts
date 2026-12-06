@@ -53,15 +53,9 @@ export async function DELETE(_req: Request, context: RouteContext) {
     return Response.json({ error: "Recording not found" }, { status: 404 });
   }
 
-  try {
-    await storage.deleteObject(existing.storageKey);
-  } catch {
-    return Response.json(
-      { error: "Failed to delete audio file" },
-      { status: 502 }
-    );
-  }
-
+  // M8: delete DB (cascade) first, then best-effort storage, no orphaned file
+  // left by DB failure and no dangling DB row if storage delete fails.
   await prisma.audioRecording.delete({ where: { id: existing.id } });
+  await storage.deleteObject(existing.storageKey).catch(() => {});
   return Response.json({ id: existing.id, deleted: true });
 }

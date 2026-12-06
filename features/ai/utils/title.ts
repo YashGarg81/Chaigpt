@@ -26,19 +26,26 @@ export async function generateConversationTitle(
   if (!trimmed) return "New Chat";
 
   try {
-    const { text } = await generateText({
-      model: getChatModel(),
-      prompt: `Generate a concise 3 to 6 word title for a chat that starts with this user message. Return only the title, no quotes or punctuation at the end.\n\nMessage: ${trimmed.slice(0, 500)}`,
-    });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const { text } = await generateText({
+        model: getChatModel(),
+        prompt: `Generate a concise 3 to 6 word title for a chat that starts with this user message. Return only the title, no quotes or punctuation at the end.\n\nMessage: ${trimmed.slice(0, 500)}`,
+        abortSignal: controller.signal,
+      });
 
-    const normalized = text
-      .replace(/^["'`]+|["'`]+$/g, "")
-      .replace(/[.!?]+$/, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, MAX_TITLE_LENGTH);
+      const normalized = text
+        .replace(/^["'`]+|["'`]+$/g, "")
+        .replace(/[.!?]+$/, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, MAX_TITLE_LENGTH);
 
-    return normalized || deriveFallbackTitle(trimmed);
+      return normalized || deriveFallbackTitle(trimmed);
+    } finally {
+      clearTimeout(timeout);
+    }
   } catch {
     return deriveFallbackTitle(trimmed);
   }

@@ -3,11 +3,14 @@ import { redis as defaultRedis } from "@/lib/redis";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 let redisClient: Pick<typeof defaultRedis, "eval" | "zrem" | "get" | "set" | "del" | "incr" | "pexpire"> = defaultRedis;
+let testRateLimiter: typeof checkRateLimit | undefined;
 
 export function setProviderPolicyRedisForTests(
-  client: Pick<typeof defaultRedis, "eval" | "zrem" | "get" | "set" | "del" | "incr" | "pexpire"> | null
+  client: Pick<typeof defaultRedis, "eval" | "zrem" | "get" | "set" | "del" | "incr" | "pexpire"> | null,
+  rateLimiter?: typeof checkRateLimit
 ): void {
   redisClient = client ?? defaultRedis;
+  testRateLimiter = rateLimiter;
 }
 import {
   recordExternalApiUsage,
@@ -45,6 +48,23 @@ export interface ProviderPolicy {
  * where pricing and commercial eligibility have been verified.
  */
 export const PROVIDER_POLICIES: Record<string, ProviderPolicy> = {
+  "pollinations-images": {
+    providerId: "pollinations-images",
+    service: "image-generation",
+    requiresAuth: true,
+    requiredEnvVars: ["POLLINATIONS_API_KEY"],
+    rateLimitPerMinute: 6,
+    maxConcurrency: 2,
+    timeoutMs: 90_000,
+    maxRetries: 1,
+    baseBackoffMs: 750,
+    pricingStatus: "UNVERIFIED",
+    commercialEligibility: "UNVERIFIED",
+    attributionRequired: false,
+    devActivationPermitted: true,
+    productionActivationPermitted: false,
+    entitlementVerified: false,
+  },
   "open-meteo": {
     providerId: "open-meteo",
     service: "weather",
@@ -80,8 +100,8 @@ export const PROVIDER_POLICIES: Record<string, ProviderPolicy> = {
   tavily: {
     providerId: "tavily",
     service: "web-search",
-    requiresAuth: true,
-    requiredEnvVars: ["TAVILY_API_KEY"],
+    requiresAuth: false,
+    requiredEnvVars: [],
     rateLimitPerMinute: null,
     maxConcurrency: 4,
     timeoutMs: 8_000,
@@ -116,6 +136,23 @@ export const PROVIDER_POLICIES: Record<string, ProviderPolicy> = {
     requiredEnvVars: ["OLA_MAPS_API_KEY"],
     rateLimitPerMinute: 60,
     maxConcurrency: 4,
+    timeoutMs: 8_000,
+    maxRetries: 1,
+    baseBackoffMs: 300,
+    pricingStatus: "PARTIAL",
+    commercialEligibility: "REQUIRES_PAID_PLAN",
+    attributionRequired: true,
+    devActivationPermitted: true,
+    productionActivationPermitted: false,
+    entitlementVerified: false,
+  },
+  cricapi: {
+    providerId: "cricapi",
+    service: "sports-cricket",
+    requiresAuth: true,
+    requiredEnvVars: ["CRICAPI_API_KEY"],
+    rateLimitPerMinute: 30,
+    maxConcurrency: 3,
     timeoutMs: 8_000,
     maxRetries: 1,
     baseBackoffMs: 300,
@@ -164,6 +201,9 @@ export function canActivateProviderForExecution(policy: ProviderPolicy): {
   allowed: boolean;
   reason?: string;
 } {
+  if (policy.pricingStatus === "UNVERIFIED") {
+    return { allowed: false, reason: "Provider pricing is unverified" };
+  }
   if (process.env.NODE_ENV !== "production" && policy.devActivationPermitted) {
     return { allowed: true };
   }
@@ -438,12 +478,7 @@ export async function executeWithProviderGuard<T>(
   }
 
   const limit = ctx.policy.rateLimitPerMinute ?? 30;
-  if (redisClient === defaultRedis) {
-    const rl = await checkRateLimit(`provider:${ctx.policy.providerId}:user:${ctx.userId}`, limit, 60_000);
-    if (!rl.allowed) {
-      throw new Error(rl.unavailable ? "Distributed rate limiter unavailable" : "Provider rate limit exceeded");
-    }
-  }
+  const rateLimiter = testRateLimiter ?? (redisClient === defaultRedis ? checkRateLimit : undefined);
 
   if (ctx.checkBudget) {
     const budgetOk = await ctx.checkBudget();
@@ -459,92 +494,115 @@ export async function executeWithProviderGuard<T>(
 
   let lastErr: unknown;
   let attemptsUsed = 0;
+  const recordFailure = async (err: unknown) => {
+    if (!attemptsUsed) return;
+    const info = isTransientProviderError(err);
+    await recordExternalApiUsage({
+      userId: ctx.userId,
+      conversationId: ctx.conversationId,
+      requestId: ctx.requestId,
+      provider: ctx.policy.providerId,
+      service: ctx.policy.service,
+      operation: ctx.operation,
+      status: info.isTimeout ? "TIMEOUT" : info.httpStatus === 429 ? "RATE_LIMITED" : "FAILED",
+      httpStatus: info.httpStatus ?? null,
+      latencyMs: Date.now() - start,
+      retryCount: attemptsUsed - 1,
+      costStatus: ctx.costStatus ?? "UNAVAILABLE",
+    }).catch(() => {});
+  };
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    attemptsUsed = attempt + 1;
-    const remainingMs = overallDeadline - Date.now();
-    if (remainingMs <= 0) {
-      lastErr = new Error("Provider overall deadline exceeded");
-      break;
-    }
-
-    const cb = await checkDistributedCircuitBreaker(ctx.policy.providerId);
-    if (!cb.allowed) {
-      throw new Error(cb.reason ?? "Provider circuit breaker is open");
-    }
-
-    const slot = await acquireProviderConcurrencySlot(ctx.policy, ctx.userId);
-    if (!slot.allowed) {
-      throw new Error(slot.reason ?? "Provider concurrency limit reached");
-    }
-
-    const attemptTimeoutMs = Math.min(ctx.policy.timeoutMs, remainingMs);
-    try {
-      const result = await runWithTimeout(fn, attemptTimeoutMs, ctx.signal);
-      await recordDistributedProviderSuccess(ctx.policy.providerId);
-      await recordExternalApiUsage({
-        userId: ctx.userId,
-        conversationId: ctx.conversationId,
-        requestId: ctx.requestId,
-        provider: ctx.policy.providerId,
-        service: ctx.policy.service,
-        operation: ctx.operation,
-        status: "SUCCESS",
-        latencyMs: Date.now() - start,
-        retryCount: attempt,
-        costStatus: ctx.costStatus ?? "UNAVAILABLE",
-        costUsd: ctx.costUsd ?? null,
-      });
-      return result;
-    } catch (err) {
-      lastErr = err;
-      await recordDistributedProviderFailure(ctx.policy.providerId);
-      const info = isTransientProviderError(err);
-
-      if (!info.transient || attempt + 1 >= maxAttempts || ctx.signal?.aborted) {
-        await recordExternalApiUsage({
-          userId: ctx.userId,
-          conversationId: ctx.conversationId,
-          requestId: ctx.requestId,
-          provider: ctx.policy.providerId,
-          service: ctx.policy.service,
-          operation: ctx.operation,
-          status: info.isTimeout
-            ? "TIMEOUT"
-            : info.httpStatus === 429
-              ? "RATE_LIMITED"
-              : "FAILED",
-          httpStatus: info.httpStatus ?? null,
-          latencyMs: Date.now() - start,
-          retryCount: attempt,
-          costStatus: ctx.costStatus ?? "UNAVAILABLE",
-        });
-        throw err;
-      }
-
-      const delayMs = computeRetryDelayMs(attempt, ctx.policy.baseBackoffMs, info.retryAfter);
-      const timeLeft = overallDeadline - Date.now();
-      if (timeLeft <= 0 || delayMs >= timeLeft) {
+  try {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      ctx.signal?.throwIfAborted();
+      const remainingMs = overallDeadline - Date.now();
+      if (remainingMs <= 0) {
         lastErr = new Error("Provider overall deadline exceeded");
         break;
       }
-      await sleepWithAbort(delayMs, ctx.signal);
-    } finally {
-      await slot.release();
-    }
-  }
 
-  await recordExternalApiUsage({
-    userId: ctx.userId,
-    conversationId: ctx.conversationId,
-    requestId: ctx.requestId,
-    provider: ctx.policy.providerId,
-    service: ctx.policy.service,
-    operation: ctx.operation,
-    status: "TIMEOUT",
-    latencyMs: Date.now() - start,
-    retryCount: Math.max(0, attemptsUsed - 1),
-    costStatus: ctx.costStatus ?? "UNAVAILABLE",
-  });
-  throw lastErr instanceof Error ? lastErr : new Error("Provider execution failed");
+      if (rateLimiter) {
+        for (const scope of [`user:${ctx.userId}`, "global"]) {
+          const admission = await rateLimiter(`provider:${ctx.policy.providerId}:${scope}`, limit, 60_000);
+          if (!admission.allowed) {
+            throw Object.assign(
+              new Error(admission.unavailable ? "Distributed rate limiter unavailable" : "Provider rate limit exceeded"),
+              admission.unavailable ? {} : { httpStatus: 429, retryAfter: String(admission.retryAfterSeconds) }
+            );
+          }
+        }
+      }
+
+      const cb = await checkDistributedCircuitBreaker(ctx.policy.providerId);
+      if (!cb.allowed) {
+        throw new Error(cb.reason ?? "Provider circuit breaker is open");
+      }
+
+      const slot = await acquireProviderConcurrencySlot(ctx.policy, ctx.userId);
+      if (!slot.allowed) {
+        throw new Error(slot.reason ?? "Provider concurrency limit reached");
+      }
+
+      const attemptTimeoutMs = Math.min(ctx.policy.timeoutMs, overallDeadline - Date.now());
+      try {
+        if (attemptTimeoutMs <= 0) {
+          lastErr = new Error("Provider overall deadline exceeded");
+          break;
+        }
+        ctx.signal?.throwIfAborted();
+        attemptsUsed++;
+        const result = await runWithTimeout(fn, attemptTimeoutMs, ctx.signal);
+        // 2.3: provider execution succeeded. Circuit-breaker + ledger bookkeeping
+        // is best-effort and must NOT convert success into failure or trigger a
+        // retry (which would duplicate external paid calls).
+        await recordDistributedProviderSuccess(ctx.policy.providerId).catch(() => {});
+        try {
+          await recordExternalApiUsage({
+            userId: ctx.userId,
+            conversationId: ctx.conversationId,
+            requestId: ctx.requestId,
+            provider: ctx.policy.providerId,
+            service: ctx.policy.service,
+            operation: ctx.operation,
+            status: "SUCCESS",
+            latencyMs: Date.now() - start,
+            retryCount: attempt,
+            costStatus: ctx.costStatus ?? "UNAVAILABLE",
+            costUsd: ctx.costUsd ?? null,
+          });
+        } catch {
+          // usage ledger unavailable must not fail the provider result
+        }
+        return result;
+      } catch (err) {
+        lastErr = err;
+        const info = isTransientProviderError(err);
+        const aborted = ctx.signal?.aborted === true;
+        // 2.4: user cancellation / abort is not a provider outage and must not
+        // trip the circuit breaker.
+        if (!aborted) {
+          await recordDistributedProviderFailure(ctx.policy.providerId).catch(() => {});
+        }
+
+        if (!info.transient || attempt + 1 >= maxAttempts || aborted) {
+          throw err;
+        }
+
+        const delayMs = computeRetryDelayMs(attempt, ctx.policy.baseBackoffMs, info.retryAfter);
+        const timeLeft = overallDeadline - Date.now();
+        if (timeLeft <= 0 || delayMs >= timeLeft) {
+          // Preserve the real provider error (e.g. HTTP 429 with Retry-After)
+          // instead of replacing it with a generic deadline error.
+          break;
+        }
+        await sleepWithAbort(delayMs, ctx.signal);
+      } finally {
+        await slot.release();
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error("Provider execution failed");
+  } catch (error) {
+    await recordFailure(lastErr ?? error);
+    throw error;
+  }
 }

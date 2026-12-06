@@ -37,6 +37,16 @@ export default function RootLayout({
       className={cn("h-full", "antialiased", geistSans.variable, geistMono.variable, "font-sans", inter.variable)}
       suppressHydrationWarning
     >
+      <head>
+        {/* Pre-paint theme script: applies correct light/dark class + colorScheme
+            on <html> before first paint to prevent a white/FOUC flash on refresh.
+            Keep in sync with ThemeProvider (localStorage key "theme", system default). */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{var s=window.localStorage.getItem('theme');var m=window.matchMedia('(prefers-color-scheme: dark)').matches;var t=(s==='light'||s==='dark'||s==='system')?s:'system';var d=t==='dark'||(t==='system'&&m);var e=document.documentElement;e.classList.remove('light','dark');e.classList.add(d?'dark':'light');e.style.colorScheme=d?'dark':'light';}catch(e){}})();`,
+          }}
+        />
+      </head>
       <body className="min-h-full flex flex-col bg-background text-foreground">
         <ClerkProvider>
           <QueryProvider>

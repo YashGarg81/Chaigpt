@@ -137,11 +137,31 @@ describe("Phase 0: SSRF Outbound HTTP Security Remediation", () => {
       res.headers = { location: "https://127.0.0.1/" };
       res.resume = () => {};
       cb(res);
+      res.emit("end");
     });
     try {
       await expect(safePinnedHttpsJson({ url: "https://8.8.8.8/redirect" })).rejects.toThrow("HTTP 302");
     } finally {
       redirectSpy.mockRestore();
+    }
+
+    const quotaSpy = mockHttpsRequest((_req, cb) => {
+      const res = new EventEmitter() as EventEmitter & { statusCode?: number; headers: Record<string, string>; resume: () => void };
+      res.statusCode = 429;
+      res.headers = { "content-type": "application/json", "retry-after": "60" };
+      res.resume = () => {};
+      cb(res);
+      res.emit("data", Buffer.from('{"reason":"quota exceeded"}'));
+      res.emit("end");
+    });
+    try {
+      await expect(safePinnedHttpsJson({ url: "https://8.8.8.8/quota" })).rejects.toMatchObject({
+        httpStatus: 429,
+        retryAfter: "60",
+        providerMessage: "quota exceeded",
+      });
+    } finally {
+      quotaSpy.mockRestore();
     }
 
     const ctSpy = mockHttpsRequest((_req, cb) => {

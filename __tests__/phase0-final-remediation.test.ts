@@ -219,6 +219,8 @@ describe("Phase 0 Final Remediation: Distributed Controls, Guard, Usage & Tool R
     let zremCount = 0;
     let recordedStatus = "";
     let recordedRetries = -1;
+    const admissions: string[] = [];
+    let accountBudget = 2;
 
     setProviderPolicyRedisForTests({
       eval: async () => 1,
@@ -231,7 +233,11 @@ describe("Phase 0 Final Remediation: Distributed Controls, Guard, Usage & Tool R
       del: async () => 1,
       incr: async () => 1,
       pexpire: async () => 1,
-    } as never);
+    } as never, async (key) => {
+      admissions.push(key);
+      const allowed = !key.endsWith(":global") || accountBudget-- > 0;
+      return { allowed, remaining: 0, retryAfterSeconds: 60 };
+    });
     prisma.externalApiUsage.upsert = (async (args: { create: { status: string; retryCount: number } }) => {
       recordedStatus = args.create.status;
       recordedRetries = args.create.retryCount;
@@ -262,6 +268,24 @@ describe("Phase 0 Final Remediation: Distributed Controls, Guard, Usage & Tool R
       expect(recordedStatus).toBe("SUCCESS");
       expect(recordedRetries).toBe(1);
       expect(zremCount).toBe(2);
+      expect(admissions).toEqual([
+        "provider:frankfurter:user:u_r", "provider:frankfurter:global",
+        "provider:frankfurter:user:u_r", "provider:frankfurter:global",
+      ]);
+
+      accountBudget = 1;
+      let limitedAttempts = 0;
+      await expect(executeWithProviderGuard(
+        { policy: activePolicy, userId: "u_r", requestId: "req_limited", operation: "latest" },
+        async () => {
+          limitedAttempts++;
+          throw { httpStatus: 503, message: "Service Unavailable" };
+        }
+      )).rejects.toMatchObject({ httpStatus: 429 });
+      expect(limitedAttempts).toBe(1);
+      expect(recordedStatus).toBe("FAILED");
+      expect(recordedRetries).toBe(0);
+      accountBudget = 10;
 
       // 2. Permanent 401 is not retried
       let permAttempts = 0;

@@ -1,4 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { setRealtimeJsonTransportForTests } from "@/features/realtime/http";
+import { setProviderPolicyRedisForTests } from "@/features/tools/utils/provider-policy";
+import { prisma } from "@/lib/db";
 import {
   buildRealtimeCacheKey,
   setRealtimeCacheRedisForTests,
@@ -13,18 +16,51 @@ import { RealtimeProviderError } from "@/features/realtime/types";
 import { getRegisteredChatTools } from "@/features/tools/utils/tool-registry";
 
 describe("Phase 2: Tavily AI Web Search Adapter & Security", () => {
-  it("throws AUTH_CONFIG_ERROR when TAVILY_API_KEY is missing", async () => {
+  let originalUsageUpsert: typeof prisma.externalApiUsage.upsert;
+
+  beforeEach(() => {
+    originalUsageUpsert = prisma.externalApiUsage.upsert;
+    prisma.externalApiUsage.upsert = (async () => ({})) as never;
+    setRealtimeCacheRedisForTests({
+      get: async () => null,
+      set: async () => "OK",
+      del: async () => 1,
+    } as never);
+  });
+
+  afterEach(() => {
+    setRealtimeCacheRedisForTests(null);
+    prisma.externalApiUsage.upsert = originalUsageUpsert;
+  });
+
+  it("supports keyless mode when TAVILY_API_KEY is missing", async () => {
     const prev = process.env.TAVILY_API_KEY;
     delete process.env.TAVILY_API_KEY;
+    setProviderPolicyRedisForTests({
+      eval: (async () => 1) as never,
+      zrem: async () => 1,
+      get: (async () => null) as never,
+      set: async () => "OK",
+      del: async () => 1,
+      incr: async () => 1,
+      pexpire: async () => 1,
+    });
+    setRealtimeJsonTransportForTests(async () => ({
+      results: [
+        {
+          title: "Keyless AI News",
+          url: "https://example.com/ai-news",
+          content: "Keyless Tavily search result",
+        },
+      ],
+    }));
     try {
-      await expect(
-        searchWithTavily({ query: "latest AI news" }, { userId: "u1", requestId: "r1" })
-      ).rejects.toMatchObject({
-        code: "AUTH_CONFIG_ERROR",
-        provider: "tavily",
-        transient: false,
-      });
+      const res = await searchWithTavily({ query: "latest AI news" }, { userId: "u1", requestId: "r1" });
+      expect(res.provider).toBe("tavily");
+      expect(res.data.results).toHaveLength(1);
     } finally {
+      setRealtimeJsonTransportForTests(null);
+      setProviderPolicyRedisForTests(null);
       if (prev !== undefined) process.env.TAVILY_API_KEY = prev;
     }
   });

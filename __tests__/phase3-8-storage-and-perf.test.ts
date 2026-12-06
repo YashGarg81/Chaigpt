@@ -21,6 +21,68 @@ describe("Phase 3.8: Storage Hardening & Performance Benchmarks", () => {
     if (prevBucket !== undefined) process.env.S3_BUCKET = prevBucket;
   });
 
+  it("fails closed in production when durable S3 storage is not configured", () => {
+    const prev = {
+      NODE_ENV: process.env.NODE_ENV,
+      NEXT_PHASE: process.env.NEXT_PHASE,
+      STORAGE_BACKEND: process.env.STORAGE_BACKEND,
+    };
+    (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+    delete process.env.NEXT_PHASE;
+    delete process.env.STORAGE_BACKEND;
+    try {
+      expect(() => createStorageProvider()).toThrow(
+        "STORAGE_BACKEND must be 's3' in production"
+      );
+    } finally {
+      Object.entries(prev).forEach(([key, value]) => {
+        if (value !== undefined) process.env[key] = value;
+        else delete process.env[key];
+      });
+    }
+  });
+
+  it("rejects credential-bearing S3 endpoints and encodes object keys consistently", async () => {
+    const prev = {
+      STORAGE_BACKEND: process.env.STORAGE_BACKEND,
+      S3_ENDPOINT: process.env.S3_ENDPOINT,
+      S3_BUCKET: process.env.S3_BUCKET,
+      S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+      S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+    };
+    process.env.STORAGE_BACKEND = "s3";
+    process.env.S3_BUCKET = "chaigpt-private";
+    process.env.S3_ACCESS_KEY_ID = "test-key";
+    process.env.S3_SECRET_ACCESS_KEY = "test-secret";
+
+    try {
+      process.env.S3_ENDPOINT = "https://user:pass@s3.example.test";
+      expect(() => createStorageProvider()).toThrow("must not contain credentials");
+
+      process.env.S3_ENDPOINT = "https://s3.example.test";
+      const urls: string[] = [];
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        urls.push(String(input));
+        return new Response(null, { status: 200 });
+      }) as typeof fetch;
+      try {
+        const s3 = createStorageProvider();
+        await s3.putObject("u1/c1/a b#c?.txt", Buffer.from("x"));
+        expect(urls).toHaveLength(1);
+        expect(urls[0]).toContain("/chaigpt-private/u1/c1/a%20b%23c%3F.txt");
+        expect(urls[0]).not.toContain("?");
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    } finally {
+      Object.entries(prev).forEach(([key, value]) => {
+        if (value !== undefined) process.env[key] = value;
+        else delete process.env[key];
+      });
+    }
+  });
+
   it("generates safe non-guessable storage keys", () => {
     const key = createStorageKey("user_1", "conv_1", "PDF");
     expect(key).toMatch(/^user_1\/conv_1\/[0-9a-f-]+\.pdf$/);

@@ -102,7 +102,7 @@ export async function searchStockSymbols(
   const { value, cacheHit, cachedAt } = await withRealtimeCache(
     cacheKey,
     SYMBOL_SEARCH_TTL_SECONDS,
-    async () => {
+    async (signal) => {
       const params = new URLSearchParams({
         function: "SYMBOL_SEARCH",
         keywords: cleanKeywords,
@@ -113,7 +113,7 @@ export async function searchStockSymbols(
         operation: "symbol_search",
         url: `https://${ALPHA_VANTAGE_HOST}/query?${params.toString()}`,
         allowedHostnames: [ALPHA_VANTAGE_HOST],
-        ctx,
+        ctx: { ...ctx, signal },
       });
       assertNoAlphaVantageError(raw);
       const best = Array.isArray(raw.bestMatches) ? raw.bestMatches : [];
@@ -133,7 +133,8 @@ export async function searchStockSymbols(
         });
       }
       return { keywords: cleanKeywords, matches };
-    }
+    },
+    { signal: ctx.signal, providerId: "alpha-vantage" }
   );
 
   return {
@@ -180,7 +181,7 @@ export async function getStockQuote(
   const { value, cacheHit, cachedAt } = await withRealtimeCache<NormalizedStockQuote>(
     cacheKey,
     GLOBAL_QUOTE_TTL_SECONDS,
-    async () => {
+    async (signal) => {
       const params = new URLSearchParams({
         function: "GLOBAL_QUOTE",
         symbol: cleanSymbol,
@@ -191,7 +192,7 @@ export async function getStockQuote(
         operation: "global_quote",
         url: `https://${ALPHA_VANTAGE_HOST}/query?${params.toString()}`,
         allowedHostnames: [ALPHA_VANTAGE_HOST],
-        ctx,
+        ctx: { ...ctx, signal },
       });
       assertNoAlphaVantageError(raw);
       const q = raw["Global Quote"] as Record<string, unknown> | undefined;
@@ -218,7 +219,8 @@ export async function getStockQuote(
         change: parseFiniteNumber(q?.["09. change"]),
         changePercent: parseFiniteNumber(q?.["10. change percent"]),
       };
-    }
+    },
+    { signal: ctx.signal, providerId: "alpha-vantage" }
   );
 
   return {
@@ -278,7 +280,7 @@ export async function getStockDailyHistory(
   const { value, cacheHit, cachedAt } = await withRealtimeCache<DailyHistoryData>(
     cacheKey,
     DAILY_HISTORY_TTL_SECONDS,
-    async () => {
+    async (signal) => {
       const params = new URLSearchParams({
         function: "TIME_SERIES_DAILY",
         symbol: cleanSymbol,
@@ -290,7 +292,7 @@ export async function getStockDailyHistory(
         operation: "time_series_daily",
         url: `https://${ALPHA_VANTAGE_HOST}/query?${params.toString()}`,
         allowedHostnames: [ALPHA_VANTAGE_HOST],
-        ctx,
+        ctx: { ...ctx, signal },
       });
       assertNoAlphaVantageError(raw);
       const series = raw["Time Series (Daily)"] as Record<string, Record<string, unknown>> | undefined;
@@ -350,7 +352,8 @@ export async function getStockDailyHistory(
           periodLow,
         },
       };
-    }
+    },
+    { signal: ctx.signal, providerId: "alpha-vantage" }
   );
 
   return {

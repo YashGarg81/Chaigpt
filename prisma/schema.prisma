@@ -13,68 +13,658 @@ datasource db {
 }
 
 model User {
-  id        String   @id @default(uuid())
-  clerkId   String   @unique
-  email     String?  @unique
+  id              String   @id @default(uuid())
+  clerkId         String   @unique
+  email           String?  @unique
   firstName       String?
   lastName        String?
   imageUrl        String?
-  bio             String?   @db.Text
+  bio             String?  @db.Text
   defaultModel    String?
-  themePreference String    @default("system")
-  createdAt       DateTime  @default(now())
-  updatedAt DateTime @updatedAt
+  themePreference String   @default("system")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 
-  conversations Conversation[]
-  folders       ConversationFolder[]
-  attachments   Attachment[]
-  summaries     ConversationSummary[]
-  shares        ConversationShare[]
-  tokenUsages   TokenUsage[]
-  quota         UserQuota?
-  reservations  QuotaReservation[]
-  audioRecordings AudioRecording[]
+  conversations           Conversation[]
+  conversationGenerations ConversationGeneration[] @relation("ConversationGenerationInitiator")
+
+  folders                         ConversationFolder[]
+  attachments                     Attachment[]
+  summaries                       ConversationSummary[]
+  shares                          ConversationShare[]
+  tokenUsages                     TokenUsage[]
+  quota                           UserQuota?
+  reservations                    QuotaReservation[]
+  audioRecordings                 AudioRecording[]
+  geofences                       GeofenceOwnership[]
+  savedPlaces                     SavedPlace[]
+  sharedLocations                 SharedLocation[]
+  memories                        UserMemory[]
+  agentTasks                      AgentTask[]
+  automations                     AutomationSchedule[]
+  automationNotifications         AutomationNotification[]
+  knowledgeEdges                  KnowledgeEdge[]
+  workspaces                      WorkspaceMember[]
+  integrations                    IntegrationConnection[]
+  evaluations                     QualityEvaluation[]
+  documents                       Document[]
+  documentChunks                  DocumentChunk[]
+  documentRevisions               DocumentRevision[]
+  pages                           Page[]
+  sites                           Site[]
+  assistants                      Assistant[]
+  assistantVersions               AssistantVersion[]
+  integrationCredentials          IntegrationCredential[]
+  imageGenerations                ImageGeneration[]
+  imageGenerationOutputs          ImageGenerationOutput[]
+  researchRuns                    ResearchRun[]
+  activityEvents                  ActivityEvent[]
+  memoryItems                     MemoryItem[]
+  memoryProposals                 MemoryProposal[]
+  tasks                           UserTask[]
+  sessionSummaries                SessionSummary[]
+  syncRuns                        SyncRun[]
+  conversationContinuations       ConversationContinuation[]
+  conversationMemberships         ConversationMember[]
+  conversationInvitationsSent     ConversationInvitation[]   @relation("ConversationInvitationInviter")
+  conversationInvitationsAccepted ConversationInvitation[]   @relation("ConversationInvitationAcceptedBy")
+  conversationMemberInvites       ConversationMember[]       @relation("ConversationMemberInviter")
+  sentMessages                    Message[]                  @relation("MessageSender")
+  connectorResources              ConnectorResource[]
 }
 
-model ConversationFolder {
-  id        String   @id @default(cuid())
+model SavedPlace {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  collection String   @default("Favorites")
+  name       String
+  placeId    String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([userId, collection])
+}
+
+model SharedLocation {
+  id        String    @id @default(cuid())
   userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  title     String
+  placeId   String?
+  latitude  Float?
+  longitude Float?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model UserMemory {
+  id                   String   @id @default(cuid())
+  userId               String
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category             String
+  content              String   @db.Text
+  sourceConversationId String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@index([userId, category])
+}
+
+model AgentTask {
+  id                String           @id @default(cuid())
+  userId            String
+  user              User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agent             String
+  objective         String           @db.Text
+  status            String           @default("pending")
+  stepsJson         String           @db.Text
+  repoFullName      String?
+  branch            String?
+  logsJson          String           @default("[]") @db.Text
+  proposedDiff      String?          @db.Text
+  conversationId    String?
+  conversation      Conversation?    @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  idempotencyKey    String?
+  maxSteps          Int              @default(50)
+  maxDurationMs     Int              @default(900000)
+  maxReplans        Int              @default(3)
+  replanCount       Int              @default(0)
+  executionRevision Int              @default(0)
+  eventSequence     Int              @default(0)
+  leaseToken        String?
+  leaseOwner        String?
+  leaseExpiresAt    DateTime?
+  cancelRequestedAt DateTime?
+  pausedAt          DateTime?
+  startedAt         DateTime?
+  completedAt       DateTime?
+  checkpointJson    String?          @db.Text
+  resultJson        String?          @db.Text
+  errorCode         String?
+  retainUntil       DateTime?
+  steps             AgentStep[]
+  approvals         AgentApproval[]
+  events            AgentTaskEvent[]
+  llmCalls          AgentLLMCall[]
+  toolCalls         AgentToolCall[]
+  automationRuns    AutomationRun[]
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, status])
+  @@index([conversationId, status])
+  @@index([leaseExpiresAt])
+  @@index([retainUntil])
+}
+
+model AgentStep {
+  id               String          @id @default(cuid())
+  taskId           String
+  order            Int
+  title            String
+  description      String          @db.Text
+  status           String          @default("pending")
+  dependsOnStepIds String          @default("[]") @db.Text
+  expectedOutput   String?         @db.Text
+  requiredTools    String          @default("[]") @db.Text
+  approvalRequired Boolean         @default(false)
+  successCriteria  String          @default("[]") @db.Text
+  attempt          Int             @default(0)
+  maxAttempts      Int             @default(1)
+  idempotencyKey   String
+  inputJson        String?         @db.Text
+  outputJson       String?         @db.Text
+  checkpointJson   String?         @db.Text
+  errorCode        String?
+  startedAt        DateTime?
+  completedAt      DateTime?
+  retainUntil      DateTime?
+  task             AgentTask       @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  approvals        AgentApproval[]
+  toolCalls        AgentToolCall[]
+
+  @@unique([taskId, order])
+  @@unique([taskId, idempotencyKey])
+  @@index([taskId, status, order])
+  @@index([retainUntil])
+}
+
+model AgentApproval {
+  id                String     @id @default(cuid())
+  taskId            String
+  stepId            String?
+  requestedByUserId String
+  approverUserId    String
+  status            String     @default("pending")
+  toolName          String
+  actionType        String
+  target            String?
+  actionJson        String     @db.Text
+  actionSha256      String
+  parameterVersion  Int        @default(1)
+  idempotencyKey    String
+  expiresAt         DateTime
+  resolvedAt        DateTime?
+  resolvedByUserId  String?
+  rejectionReason   String?
+  createdAt         DateTime   @default(now())
+  retainUntil       DateTime?
+  task              AgentTask  @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  step              AgentStep? @relation(fields: [stepId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, idempotencyKey])
+  @@index([approverUserId, status, expiresAt])
+  @@index([taskId, stepId, status])
+  @@index([retainUntil])
+}
+
+model AgentTaskEvent {
+  id             String    @id @default(cuid())
+  taskId         String
+  conversationId String?
+  stepId         String?
+  sequence       Int
+  type           String
+  actorUserId    String?
+  payload        String?   @db.Text
+  createdAt      DateTime  @default(now())
+  retainUntil    DateTime?
+  idempotencyKey String
+  task           AgentTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, sequence])
+  @@unique([taskId, idempotencyKey])
+  @@index([taskId, sequence])
+  @@index([conversationId, sequence])
+  @@index([taskId, type, sequence])
+  @@index([retainUntil])
+}
+
+model AgentLLMCall {
+  id           String    @id @default(cuid())
+  taskId       String
+  role         String
+  provider     String
+  model        String?
+  status       String
+  inputTokens  Int?
+  outputTokens Int?
+  totalTokens  Int?
+  costUsd      Float?
+  latencyMs    Int?
+  requestId    String?
+  errorCode    String?
+  createdAt    DateTime  @default(now())
+  task         AgentTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, createdAt])
+  @@index([taskId, role])
+}
+
+model AgentToolCall {
+  id                  String     @id @default(cuid())
+  taskId              String
+  stepId              String?
+  toolName            String
+  status              String
+  argsJson            String?    @db.Text
+  outputJson          String?    @db.Text
+  durationMs          Int?
+  approvedByUserId    String?
+  approvalId          String?
+  sideEffectUncertain Boolean    @default(false)
+  errorCode           String?
+  idempotencyKey      String
+  createdAt           DateTime   @default(now())
+  task                AgentTask  @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  step                AgentStep? @relation(fields: [stepId], references: [id], onDelete: SetNull)
+
+  @@unique([taskId, idempotencyKey])
+  @@index([taskId, createdAt])
+  @@index([taskId, status])
+}
+
+model AutomationSchedule {
+  id                     String          @id @default(cuid())
+  userId                 String
+  user                   User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name                   String
+  schedule               String
+  timezone               String
+  enabled                Boolean         @default(true)
+  authorizationState     String          @default("AUTHORIZED")
+  authorizationRevision  Int             @default(0)
+  authorizationChangedAt DateTime        @default(now())
+  authorizationChangedBy String?
+  objective              String          @default("") @db.Text
+  agent                  String          @default("scheduled-agent")
+  model                  String?
+  outputMode             String          @default("new_chat")
+  targetConversationId   String?
+  nextRunAt              DateTime?
+  lastRunAt              DateTime?
+  lastRunStatus          String?
+  failureCount           Int             @default(0)
+  autoPauseAfterFailures Int?
+  revision               Int             @default(0)
+  lastRunKey             String?
+  runs                   AutomationRun[]
+  createdAt              DateTime        @default(now())
+  updatedAt              DateTime        @updatedAt
+
+  @@index([userId, enabled])
+}
+
+model AutomationRun {
+  id                            String             @id @default(cuid())
+  scheduleId                    String
+  occurrenceKey                 String
+  occurrenceAt                  DateTime
+  status                        String             @default("PENDING")
+  claimOwner                    String?
+  leaseExpiresAt                DateTime?
+  executionRevision             Int                @default(0)
+  authorizationRevision         Int                @default(0)
+  attempts                      Int                @default(0)
+  nextAttemptAt                 DateTime?
+  lastError                     String?            @db.Text
+  claimedAt                     DateTime?
+  startedAt                     DateTime?
+  completedAt                   DateTime?
+  agentTaskId                   String?            @unique
+  trigger                       String             @default("scheduled")
+  durationMs                    Int?
+  outputConversationId          String?
+  materializedBy                String?
+  materializedExecutionRevision Int?
+  createdAt                     DateTime           @default(now())
+  updatedAt                     DateTime           @updatedAt
+  schedule                      AutomationSchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+  agentTask                     AgentTask?         @relation(fields: [agentTaskId], references: [id], onDelete: SetNull)
+
+  @@unique([scheduleId, occurrenceKey])
+  @@index([status, nextAttemptAt, leaseExpiresAt])
+  @@index([scheduleId, occurrenceAt])
+}
+
+model AutomationNotification {
+  id          String   @id @default(cuid())
+  userId      String
+  scheduleId  String?
+  runId       String?
+  type        String
+  title       String
+  body        String   @db.Text
+  readAt      DateTime?
+  createdAt   DateTime @default(now())
+  user        User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId, readAt, createdAt])
+  @@index([scheduleId])
+  @@index([runId])
+}
+
+model SchedulerHeartbeat {
+  id           String   @id
+  workerId     String   @unique
+  state        String
+  lastTickAt   DateTime
+  activeClaims Int      @default(0)
+  updatedAt    DateTime @updatedAt
+}
+
+model KnowledgeEdge {
+  id                   String   @id @default(cuid())
+  userId               String
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourceEntity         String
+  relation             String
+  targetEntity         String
+  sourceConversationId String?
+  createdAt            DateTime @default(now())
+
+  @@index([userId, sourceEntity])
+}
+
+model Workspace {
+  id        String            @id @default(cuid())
   name      String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+  members   WorkspaceMember[]
+}
 
-  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
-  conversations Conversation[]
+model WorkspaceMember {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role        String    @default("viewer")
+  createdAt   DateTime  @default(now())
 
-  @@unique([userId, name])
+  @@unique([workspaceId, userId])
   @@index([userId])
 }
 
+model IntegrationConnection {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider  String
+  scopes    String[]
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, provider])
+}
+
+model ConnectorResource {
+  id           String    @id @default(cuid())
+  userId       String
+  provider     String
+  externalId   String
+  name         String
+  resourceType String
+  selected     Boolean   @default(true)
+  metadata     Json
+  lastSyncedAt DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider, externalId])
+  @@index([userId, provider, selected])
+}
+
+model SyncRun {
+  id          String    @id @default(cuid())
+  userId      String
+  provider    String
+  status      String    @default("queued")
+  attempts    Int       @default(0)
+  error       String?
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, provider, status])
+}
+
+model QualityEvaluation {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationId  String?
+  toolSuccessRate Float
+  citationCount   Int
+  latencyMs       Int
+  passed          Boolean
+  createdAt       DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+/// Server-side ownership binding for Ola Maps geofences. Ola geofences are
+/// scoped to a provider project, not a ChaiGPT user, so every geofence created
+/// through the product is claimed here and every read/write is authorised
+/// against this table before the provider is called.
+model GeofenceOwnership {
+  id             String   @id
+  userId         String
+  name           String
+  latitude       Float
+  longitude      Float
+  radiusMeters   Int
+  providerStatus String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model ConversationFolder {
+  id          String    @id @default(cuid())
+  userId      String
+  name        String
+  description String?   @db.Text
+  goals       String?   @db.Text
+  status      String    @default("active")
+  tags        Json?
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversations    Conversation[]
+  summaries        ProjectSummary[]
+  activities       ActivityEvent[]
+  memoryItems      MemoryItem[]
+  memoryProposals  MemoryProposal[]
+  tasks            UserTask[]
+  sessionSummaries SessionSummary[]
+  documents        Document[]
+
+  @@unique([userId, name])
+  @@index([userId])
+  @@index([userId, status, updatedAt])
+}
+
+model ProjectSummary {
+  id        String             @id @default(cuid())
+  folderId  String
+  version   Int                @default(1)
+  content   String             @db.Text
+  sourceIds Json?
+  createdAt DateTime           @default(now())
+  folder    ConversationFolder @relation(fields: [folderId], references: [id], onDelete: Cascade)
+
+  @@unique([folderId, version])
+  @@index([folderId, createdAt])
+}
+
+model ActivityEvent {
+  id        String             @id @default(cuid())
+  folderId  String
+  userId    String
+  type      String
+  payload   Json
+  createdAt DateTime           @default(now())
+  folder    ConversationFolder @relation(fields: [folderId], references: [id], onDelete: Cascade)
+  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, folderId, createdAt])
+}
+
+model MemoryItem {
+  id             String              @id @default(cuid())
+  userId         String
+  folderId       String?
+  type           String
+  content        String              @db.Text
+  sourceRefs     Json
+  confidence     Float               @default(1)
+  importance     Int                 @default(3)
+  pinned         Boolean             @default(false)
+  status         String              @default("active")
+  supersededById String?
+  lastUsedAt     DateTime?
+  expiresAt      DateTime?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+  user           User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder         ConversationFolder? @relation(fields: [folderId], references: [id], onDelete: Cascade)
+  supersededBy   MemoryItem?         @relation("MemorySupersession", fields: [supersededById], references: [id], onDelete: SetNull)
+  supersedes     MemoryItem[]        @relation("MemorySupersession")
+
+  @@index([userId, folderId, updatedAt])
+  @@index([userId, status, importance])
+}
+
+model MemoryProposal {
+  id         String              @id @default(cuid())
+  userId     String
+  folderId   String?
+  type       String
+  content    String              @db.Text
+  sourceRefs Json
+  confidence Float               @default(0)
+  status     String              @default("pending")
+  createdAt  DateTime            @default(now())
+  updatedAt  DateTime            @updatedAt
+  user       User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder     ConversationFolder? @relation(fields: [folderId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status, createdAt])
+}
+
+model UserTask {
+  id          String              @id @default(cuid())
+  userId      String
+  folderId    String?
+  parentId    String?
+  title       String
+  description String?             @db.Text
+  status      String              @default("todo")
+  priority    Int                 @default(3)
+  dueAt       DateTime?
+  timezone    String?
+  labels      Json
+  sourceRefs  Json
+  recurrence  String?
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+  completedAt DateTime?
+  user        User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder      ConversationFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  parent      UserTask?           @relation("TaskSubtasks", fields: [parentId], references: [id], onDelete: SetNull)
+  subtasks    UserTask[]          @relation("TaskSubtasks")
+
+  @@index([userId, folderId, status, dueAt])
+  @@index([userId, updatedAt])
+}
+
+model SessionSummary {
+  id             String              @id @default(cuid())
+  userId         String
+  folderId       String?
+  conversationId String?
+  summary        String              @db.Text
+  sourceRefs     Json
+  startedAt      DateTime
+  endedAt        DateTime            @default(now())
+  createdAt      DateTime            @default(now())
+  user           User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder         ConversationFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  conversation   Conversation?       @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([userId, folderId, endedAt])
+}
+
 model Conversation {
-  id            String    @id @default(cuid())
-  userId        String
-  title         String    @default("New Chat")
-  model         String? // e.g. gemini-2.5-flash — per-thread model override
-  systemPrompt  String?   @db.Text
-  isPinned      Boolean   @default(false)
-  pinnedAt      DateTime?
-  isArchived     Boolean   @default(false)
+  id             String              @id @default(cuid())
+  userId         String
+  title          String              @default("New Chat")
+  model          String? // e.g. gemini-2.5-flash Ã¢â‚¬â€ per-thread model override
+  systemPrompt   String?             @db.Text
+  isPinned       Boolean             @default(false)
+  pinnedAt       DateTime?
+  isArchived     Boolean             @default(false)
+  isTemporary    Boolean             @default(false)
   archivedAt     DateTime?
   deletedAt      DateTime?
   folderId       String?
   activeBranchId String?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
-  lastMessageAt  DateTime  @default(now())
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+  lastMessageAt  DateTime            @default(now())
+  eventSequence  Int                 @default(0)
+  user           User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder         ConversationFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
 
-  user   User                @relation(fields: [userId], references: [id], onDelete: Cascade)
-  folder ConversationFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
-
-  messages    Message[]
-  branches    ConversationBranch[]
-  attachments Attachment[]
-  summaries   ConversationSummary[]
-  shares      ConversationShare[]
+  messages                  Message[]
+  branches                  ConversationBranch[]
+  attachments               Attachment[]
+  summaries                 ConversationSummary[]
+  shares                    ConversationShare[]
+  conversationContinuations ConversationContinuation[]
+  continuationsFromSource   ConversationContinuation[] @relation("ConversationContinuationSource")
+  members                   ConversationMember[]
+  invitations               ConversationInvitation[]
+  generations               ConversationGeneration[]
+  agentTasks                AgentTask[]
+  researchRuns              ResearchRun[]
+  sessionSummaries          SessionSummary[]
+  events                    ConversationEvent[]
 
   @@index([userId, lastMessageAt(sort: Desc)])
   @@index([userId, isPinned, lastMessageAt(sort: Desc)])
@@ -95,6 +685,56 @@ enum MessageStatus {
   ERROR
 }
 
+enum ConversationRole {
+  OWNER
+  EDITOR
+  VIEWER
+}
+
+enum ConversationInvitationRole {
+  EDITOR
+  VIEWER
+}
+
+model ConversationMember {
+  id              String           @id @default(cuid())
+  conversationId  String
+  userId          String
+  role            ConversationRole @default(EDITOR)
+  invitedByUserId String?
+  createdAt       DateTime         @default(now())
+  removedAt       DateTime?
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  invitedBy    User?        @relation("ConversationMemberInviter", fields: [invitedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([conversationId, userId])
+  @@index([userId, removedAt])
+  @@index([conversationId, role])
+  @@index([conversationId, removedAt])
+}
+
+model ConversationInvitation {
+  id               String                     @id @default(cuid())
+  conversationId   String
+  inviterUserId    String
+  tokenHash        String                     @unique
+  role             ConversationInvitationRole @default(EDITOR)
+  invitedEmail     String?
+  expiresAt        DateTime?
+  revokedAt        DateTime?
+  acceptedAt       DateTime?
+  acceptedByUserId String?
+  createdAt        DateTime                   @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  inviter      User         @relation("ConversationInvitationInviter", fields: [inviterUserId], references: [id], onDelete: Cascade)
+  acceptedBy   User?        @relation("ConversationInvitationAcceptedBy", fields: [acceptedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, revokedAt, expiresAt])
+  @@index([inviterUserId, createdAt])
+}
 
 model ConversationBranch {
   id             String   @id @default(cuid())
@@ -109,26 +749,93 @@ model ConversationBranch {
   @@index([conversationId, createdAt])
 }
 
+enum ConversationGenerationState {
+  CREATED
+  STARTED
+  CANCELLING
+  CANCELLED
+  COMPLETED
+  FAILED
+}
+
+model ConversationGeneration {
+  id                String                      @id @default(cuid())
+  conversationId    String
+  initiatedByUserId String
+  state             ConversationGenerationState @default(CREATED)
+  idempotencyKey    String
+  createdAt         DateTime                    @default(now())
+  updatedAt         DateTime                    @updatedAt
+  startedAt         DateTime?
+  completedAt       DateTime?
+  cancelledAt       DateTime?
+  failedAt          DateTime?
+  retainUntil       DateTime?
+  errorCode         String?
+  conversation      Conversation                @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  initiator         User                        @relation("ConversationGenerationInitiator", fields: [initiatedByUserId], references: [id], onDelete: Cascade)
+  messages          Message[]
+  events            ConversationEvent[]
+
+  @@unique([conversationId, initiatedByUserId, idempotencyKey])
+  @@index([conversationId, state, createdAt])
+  @@index([initiatedByUserId, createdAt])
+  @@index([retainUntil])
+}
+
+enum ConversationEventType {
+  MESSAGE_CREATED
+  GENERATION_STARTED
+  GENERATION_PROGRESS
+  GENERATION_COMPLETED
+  GENERATION_FAILED
+  GENERATION_CANCELLED
+}
+
+model ConversationEvent {
+  id             String                  @id @default(cuid())
+  conversationId String
+  generationId   String?
+  type           ConversationEventType
+  sequence       Int
+  payload        Json?
+  createdAt      DateTime                @default(now())
+  retainUntil    DateTime?
+  conversation   Conversation            @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  generation     ConversationGeneration? @relation(fields: [generationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, sequence])
+  @@index([conversationId, type, sequence])
+  @@index([generationId, sequence])
+  @@index([retainUntil])
+}
+
 model Message {
-  id              String        @id @default(cuid())
+  id              String    @id @default(cuid())
   conversationId  String
   branchId        String?
   parentMessageId String?
-  versionNumber   Int           @default(1)
+  versionNumber   Int       @default(1)
   supersededAt    DateTime?
-  role            MessageRole
-  status          MessageStatus @default(COMPLETE)
-  content         String        @db.Text
-  parts           Json?
-  metadata        Json?
+  senderUserId    String?
+  generationId    String?   @unique
 
-  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role     MessageRole
+  status   MessageStatus @default(COMPLETE)
+  content  String        @db.Text
+  parts    Json?
+  metadata Json?
+
+  conversation Conversation            @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User?                   @relation("MessageSender", fields: [senderUserId], references: [id], onDelete: SetNull)
+  generation   ConversationGeneration? @relation(fields: [generationId], references: [id], onDelete: SetNull)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([conversationId, createdAt(sort: Desc)])
   @@index([conversationId, branchId, createdAt])
+  @@index([conversationId, senderUserId])
 }
 
 enum AttachmentStatus {
@@ -191,6 +898,10 @@ model ConversationShare {
   userId             String
   branchId           String    @default("main")
   tokenHash          String    @unique
+  encryptedToken     String?
+  tokenIv            String?
+  tokenAuthTag       String?
+  tokenKeyVersion    Int?
   title              String
   snapshotJson       Json
   includeTimestamps  Boolean   @default(true)
@@ -202,11 +913,36 @@ model ConversationShare {
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
-  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation              Conversation               @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user                      User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversationContinuations ConversationContinuation[]
 
   @@index([userId, conversationId])
   @@index([expiresAt])
+}
+
+/// Durable idempotency for independent shared-conversation continuation.
+/// One committed row per share + recipient + client request scope.
+model ConversationContinuation {
+  id                   String   @id @default(cuid())
+  scopeKey             String   @unique
+  shareId              String?
+  sourceConversationId String?
+  recipientUserId      String
+  clientRequestKey     String   @default("default")
+  conversationId       String   @unique
+  createdAt            DateTime @default(now())
+
+  share              ConversationShare? @relation(fields: [shareId], references: [id], onDelete: Cascade)
+  sourceConversation Conversation?      @relation("ConversationContinuationSource", fields: [sourceConversationId], references: [id], onDelete: Cascade)
+  recipient          User               @relation(fields: [recipientUserId], references: [id], onDelete: Cascade)
+  conversation       Conversation       @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([shareId, recipientUserId, clientRequestKey])
+  @@unique([sourceConversationId, recipientUserId, clientRequestKey])
+  @@index([recipientUserId, createdAt])
+  @@index([shareId, createdAt])
+  @@index([sourceConversationId, createdAt])
 }
 
 model TokenUsage {
@@ -260,21 +996,21 @@ model QuotaReservation {
 }
 
 model ExternalApiUsage {
-  id              String   @id @default(cuid())
-  userId          String
-  conversationId  String?
-  requestId       String
-  provider        String
-  service         String
-  operation       String
-  status          String
-  httpStatus      Int?
-  latencyMs       Int?
-  usageUnits      Int      @default(1)
-  retryCount      Int      @default(0)
-  costUsd         Float?
-  costStatus      String   @default("UNAVAILABLE") // ACTUAL | ESTIMATED | UNAVAILABLE | UNVERIFIED
-  createdAt       DateTime @default(now())
+  id             String   @id @default(cuid())
+  userId         String
+  conversationId String?
+  requestId      String
+  provider       String
+  service        String
+  operation      String
+  status         String
+  httpStatus     Int?
+  latencyMs      Int?
+  usageUnits     Int      @default(1)
+  retryCount     Int      @default(0)
+  costUsd        Float?
+  costStatus     String   @default("UNAVAILABLE") // ACTUAL | ESTIMATED | UNAVAILABLE | UNVERIFIED
+  createdAt      DateTime @default(now())
 
   @@unique([requestId, provider, operation])
   @@index([userId, createdAt])
@@ -373,3 +1109,365 @@ model AudioProcessingJob {
 
   @@index([recordingId, status])
 }
+
+model Document {
+  id          String              @id @default(cuid())
+  userId      String
+  folderId    String?
+  title       String
+  content     String              @default("")
+  status      String              @default("ready")
+  contentHash String?
+  storageKey  String?
+  version     Int                 @default(1)
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+  user        User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder      ConversationFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  revisions   DocumentRevision[]
+  chunks      DocumentChunk[]
+
+  @@index([userId, updatedAt])
+}
+
+model DocumentChunk {
+  id             String                 @id @default(cuid())
+  documentId     String
+  userId         String
+  folderId       String?
+  sequence       Int
+  text           String                 @db.Text
+  page           Int?
+  headingPath    String?
+  startOffset    Int?
+  endOffset      Int?
+  embeddingModel String?
+  embedding      Unsupported("vector")?
+  createdAt      DateTime               @default(now())
+  document       Document               @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, sequence])
+  @@index([userId, folderId, createdAt])
+}
+
+model DocumentRevision {
+  id         String   @id @default(cuid())
+  documentId String
+  userId     String
+  version    Int
+  title      String
+  content    String
+  summary    String?
+  createdAt  DateTime @default(now())
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([documentId, version])
+  @@index([userId, createdAt])
+}
+
+model Page {
+  id        String   @id @default(cuid())
+  userId    String
+  title     String
+  slug      String
+  content   String   @default("")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, slug])
+  @@index([userId, updatedAt])
+}
+
+model Site {
+  id           String   @id @default(cuid())
+  userId       String
+  title        String
+  description  String?
+  sectionsJson String   @default("[]")
+  navJson      String   @default("[]")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, updatedAt])
+}
+
+model Assistant {
+  id                 String             @id @default(cuid())
+  userId             String
+  name               String
+  description        String             @default("")
+  instructions       String             @default("")
+  modelId            String?
+  responseStyle      String             @default("balanced")
+  startersJson       String             @default("[]")
+  allowedTools       String[]           @default([])
+  version            Int                @default(1)
+  publishedVersionId String?
+  archivedAt         DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  versions           AssistantVersion[]
+
+  @@index([userId, updatedAt])
+}
+
+model AssistantVersion {
+  id            String    @id @default(cuid())
+  assistantId   String
+  userId        String
+  version       Int
+  name          String
+  description   String
+  instructions  String
+  modelId       String?
+  responseStyle String
+  startersJson  String
+  allowedTools  String[]
+  createdAt     DateTime  @default(now())
+  assistant     Assistant @relation(fields: [assistantId], references: [id], onDelete: Cascade)
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([assistantId, version])
+  @@index([userId, createdAt])
+}
+
+model IntegrationCredential {
+  id                    String    @id @default(cuid())
+  userId                String
+  provider              String
+  encryptedAccessToken  String    @db.Text
+  encryptedRefreshToken String?   @db.Text
+  iv                    String
+  authTag               String
+  keyVersion            Int       @default(1)
+  scopes                String[]
+  expiresAt             DateTime?
+  revokedAt             DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider])
+  @@index([userId, revokedAt])
+}
+
+model ResearchRun {
+  id                String               @id @default(cuid())
+  userId            String
+  conversationId    String?
+  question          String               @db.Text
+  clarifications    Json?
+  depth             String               @default("standard")
+  status            String               @default("queued")
+  plan              Json?
+  limits            Json?
+  tokensUsed        Int                  @default(0)
+  costUsd           Float                @default(0)
+  error             String?              @db.Text
+  partial           Boolean              @default(false)
+  cancelRequestedAt DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+  completedAt       DateTime?
+  user              User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation      Conversation?        @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  sources           ResearchSource[]
+  findings          ResearchFinding[]
+  claimGroups       ResearchClaimGroup[]
+  reports           ResearchReport[]
+  steps             ResearchStep[]
+  llmCalls          ResearchLLMCall[]
+
+  @@index([userId, createdAt])
+  @@index([status])
+}
+
+model ResearchSource {
+  id            String            @id @default(cuid())
+  runId         String
+  url           String            @db.Text
+  canonicalUrl  String            @db.Text
+  title         String
+  domain        String
+  author        String?
+  publishedAt   DateTime?
+  fetchedAt     DateTime?
+  status        String            @default("discovered")
+  contentHash   String?
+  extractedText String?           @db.Text
+  snippet       String?           @db.Text
+  qualityScore  Float?
+  qualityNotes  String?           @db.Text
+  createdAt     DateTime          @default(now())
+  run           ResearchRun       @relation(fields: [runId], references: [id], onDelete: Cascade)
+  findings      ResearchFinding[]
+
+  @@unique([runId, canonicalUrl])
+  @@index([runId, status])
+}
+
+model ResearchFinding {
+  id          String         @id @default(cuid())
+  runId       String
+  sourceId    String
+  subQuestion String
+  claim       String         @db.Text
+  excerpt     String         @db.Text
+  confidence  Float
+  groupId     String?
+  stance      String?
+  createdAt   DateTime       @default(now())
+  run         ResearchRun    @relation(fields: [runId], references: [id], onDelete: Cascade)
+  source      ResearchSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([runId, groupId])
+}
+
+model ResearchClaimGroup {
+  id        String      @id @default(cuid())
+  runId     String
+  summary   String      @db.Text
+  agreement String
+  sources   Json
+  createdAt DateTime    @default(now())
+  run       ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
+}
+
+model ResearchReport {
+  id        String      @id @default(cuid())
+  runId     String
+  version   Int         @default(1)
+  title     String
+  content   Json
+  markdown  String      @db.Text
+  createdAt DateTime    @default(now())
+  run       ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, version])
+}
+
+model ResearchStep {
+  id          String      @id @default(cuid())
+  runId       String
+  kind        String
+  status      String      @default("pending")
+  attempts    Int         @default(0)
+  error       String?     @db.Text
+  checkpoint  Json?
+  startedAt   DateTime?
+  completedAt DateTime?
+  createdAt   DateTime    @default(now())
+  run         ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, status])
+}
+
+model ResearchLLMCall {
+  id           String      @id @default(cuid())
+  runId        String
+  role         String
+  provider     String
+  model        String?
+  status       String
+  inputTokens  Int?
+  outputTokens Int?
+  costUsd      Float?
+  latencyMs    Int?
+  errorCode    String?
+  createdAt    DateTime    @default(now())
+  run          ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, createdAt])
+}
+
+enum ImageGenerationKind {
+  TEXT_TO_IMAGE
+  IMAGE_EDIT
+  BACKGROUND_EDIT
+  VARIATION
+}
+
+enum ImageGenerationStatus {
+  QUEUED
+  PROCESSING
+  SUCCEEDED
+  PARTIAL
+  FAILED
+  DELETED
+}
+
+enum ImageGenerationOutputStatus {
+  PENDING
+  READY
+  FAILED
+  DELETED
+}
+
+model ImageGeneration {
+  id                 String                @id @default(cuid())
+  userId             String
+  kind               ImageGenerationKind
+  status             ImageGenerationStatus @default(PROCESSING)
+  prompt             String                @db.Text
+  provider           String
+  model              String
+  size               String
+  quality            String
+  outputFormat       String
+  background         String
+  variationCount     Int
+  settingsJson       Json
+  sourceAttachmentId String?
+  sourceStorageKey   String?
+  providerRequestId  String?
+  errorCode          String?
+  groupId            String?
+  parentId           String?
+  completedAt        DateTime?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+  deletedAt          DateTime?
+
+  user     User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parent   ImageGeneration?        @relation("ImageGenerationParent", fields: [parentId], references: [id], onDelete: SetNull)
+  children ImageGeneration[]       @relation("ImageGenerationParent")
+  outputs  ImageGenerationOutput[]
+
+  @@index([userId, deletedAt, createdAt])
+  @@index([userId, status, createdAt])
+  @@index([groupId, createdAt])
+  @@index([parentId])
+}
+
+model ImageGenerationOutput {
+  id           String                      @id @default(cuid())
+  generationId String
+  ownerId      String
+  storageKey   String                      @unique
+  mimeType     String
+  sizeBytes    Int
+  width        Int?
+  height       Int?
+  checksum     String?
+  position     Int                         @default(0)
+  status       ImageGenerationOutputStatus @default(PENDING)
+  createdAt    DateTime                    @default(now())
+  updatedAt    DateTime                    @updatedAt
+  deletedAt    DateTime?
+
+  generation ImageGeneration @relation(fields: [generationId], references: [id], onDelete: Cascade)
+  owner      User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([generationId, position])
+  @@index([ownerId, deletedAt, createdAt])
+}
+
+
+

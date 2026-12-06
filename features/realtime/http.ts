@@ -36,14 +36,62 @@ export function classifyRealtimeProviderTransportError(
           status?: number;
           retryAfter?: string | null;
           code?: string;
+          providerMessage?: string | null;
         })
       : undefined;
+  const providerMessage =
+    typeof details?.providerMessage === "string" && details.providerMessage.trim()
+      ? details.providerMessage.trim().slice(0, 320)
+      : null;
   const statusFromMessage = /^HTTP (\d{3})$/.exec(message)?.[1];
   const httpStatus =
     details?.httpStatus ??
     details?.status ??
     (statusFromMessage ? Number(statusFromMessage) : undefined);
+  if (providerMessage) {
+    if (/(?:licen[cs]e|licensing|not subscribed|not entitled|entitlement|quota exceeded|commercial eligibility|project (?:is )?(?:disabled|inactive|not activated))/i.test(providerMessage)) {
+      return new RealtimeProviderError(
+        "LICENSING_BLOCKED",
+        providerId,
+        `Provider rejected the request: ${providerMessage}`,
+        { httpStatus, retryAfter: details?.retryAfter, transient: false }
+      );
+    }
+    if (/(?:could not be snapped|unable to snap|no road|road not found|out of coverage|outside coverage|no coverage|no route|routing unavailable)/i.test(providerMessage)) {
+      return new RealtimeProviderError(
+        "PROVIDER_UNAVAILABLE",
+        providerId,
+        `Provider could not use the requested points: ${providerMessage}`,
+        { httpStatus, retryAfter: details?.retryAfter, transient: false }
+      );
+    }
+    if (/(?:unauthori[sz]ed|forbidden|invalid api key|api key (?:is )?(?:invalid|missing)|authentication failed|invalid token|token (?:expired|invalid)|session (?:expired|invalid|not found)|session_id_not_found)/i.test(providerMessage)) {
+      return new RealtimeProviderError(
+        "AUTH_CONFIG_ERROR",
+        providerId,
+        `Provider authentication failed: ${providerMessage}`,
+        { httpStatus, retryAfter: details?.retryAfter, transient: false }
+      );
+    }
+    if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500 && /(?:invalid|required|missing|unsupported|malformed|bad request)/i.test(providerMessage)) {
+      return new RealtimeProviderError(
+        "INVALID_INPUT",
+        providerId,
+        `Provider rejected the request: ${providerMessage}`,
+        { httpStatus, retryAfter: details?.retryAfter, transient: false }
+      );
+    }
+  }
+
   if (httpStatus !== undefined) {
+    if (httpStatus === 401 || httpStatus === 403) {
+      return new RealtimeProviderError(
+        "AUTH_CONFIG_ERROR",
+        providerId,
+        `Provider authentication failed (HTTP ${httpStatus})`,
+        { httpStatus, retryAfter: details?.retryAfter, transient: false }
+      );
+    }
     if (httpStatus === 429) {
       return new RealtimeProviderError(
         "RATE_LIMITED",
@@ -133,6 +181,13 @@ export interface SecureProviderGetOptions {
 export async function executeGuardedProviderGetJson<T>(
   options: SecureProviderGetOptions
 ): Promise<T> {
+  return executeGuardedProviderBodylessJson<T>("GET", options);
+}
+
+export async function executeGuardedProviderBodylessJson<T>(
+  method: "GET" | "DELETE",
+  options: SecureProviderGetOptions
+): Promise<T> {
   const { policy, operation, url, allowedHostnames, headers, ctx } = options;
 
   try {
@@ -149,7 +204,7 @@ export async function executeGuardedProviderGetJson<T>(
         try {
           return (await providerJsonTransport({
             url,
-            method: "GET",
+            method,
             headers,
             allowedHostnames,
             timeoutMs: policy.timeoutMs,
@@ -171,6 +226,7 @@ export interface SecureProviderPostOptions {
   operation: string;
   url: string;
   body: unknown;
+  maxRequestBytes?: number;
   headers?: Record<string, string>;
   allowedHostnames: string[];
   costStatus?: "ACTUAL" | "ESTIMATED" | "UNAVAILABLE" | "UNVERIFIED";
@@ -185,7 +241,14 @@ export interface SecureProviderPostOptions {
 export async function executeGuardedProviderPostJson<T>(
   options: SecureProviderPostOptions
 ): Promise<T> {
-  const { policy, operation, url, body, headers, allowedHostnames, costStatus, costUsd, ctx } = options;
+  return executeGuardedProviderWriteJson<T>("POST", options);
+}
+
+export async function executeGuardedProviderWriteJson<T>(
+  method: "POST" | "PUT",
+  options: SecureProviderPostOptions
+): Promise<T> {
+  const { policy, operation, url, body, maxRequestBytes, headers, allowedHostnames, costStatus, costUsd, ctx } = options;
 
   try {
     return await executeWithProviderGuard(
@@ -203,8 +266,9 @@ export async function executeGuardedProviderPostJson<T>(
         try {
           return (await providerJsonTransport({
             url,
-            method: "POST",
+            method,
             body,
+            maxRequestBytes,
             headers,
             allowedHostnames,
             timeoutMs: policy.timeoutMs,

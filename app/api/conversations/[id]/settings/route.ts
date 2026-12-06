@@ -2,6 +2,7 @@ import { auth } from "@clerk/nextjs/server";
 import { requireUser } from "@/features/auth/action/require-user";
 import { validateChatControlsInput } from "@/features/conversation/utils/chat-controls";
 import { prisma } from "@/lib/db";
+import { readBoundedJson, RequestBodyTooLargeError } from "@/lib/request-body";
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -33,31 +34,51 @@ export async function PATCH(req: Request, context: RouteContext) {
 
   let body: unknown;
   try {
-    body = await req.json();
-  } catch {
+    body = await readBoundedJson(req, 16 * 1024);
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return Response.json({ error: "Request body too large" }, { status: 413 });
+    }
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  const parsed = validateChatControlsInput((body ?? {}) as Record<string, unknown>);
+  // 5.8: true PATCH semantics — update only explicitly supplied fields.
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return Response.json({ error: "Request body must be a JSON object" }, { status: 400 });
+  }
+  const bodyObj = body as Record<string, unknown>;
+  const has = (key: string) => Object.prototype.hasOwnProperty.call(bodyObj, key);
+
+  const parsed = validateChatControlsInput(bodyObj);
   if (!parsed.valid) {
     return Response.json({ error: parsed.error }, { status: 400 });
   }
 
+  const data: Record<string, unknown> = {};
+  if (has("model")) data.model = parsed.model;
+  if (has("systemPrompt")) data.systemPrompt = parsed.systemPrompt;
+  if (Object.keys(data).length === 0) {
+    return Response.json({ error: "No valid fields to update" }, { status: 400 });
+  }
+
   const updated = await prisma.conversation.updateMany({
     where: { id, userId: user.id, deletedAt: null },
-    data: {
-      model: parsed.model,
-      systemPrompt: parsed.systemPrompt,
-    },
+    data,
   });
 
   if (updated.count === 0) {
     return Response.json({ error: "Conversation not found" }, { status: 404 });
   }
 
+  // Re-read to return accurate current state.
+  const current = await prisma.conversation.findFirst({
+    where: { id, userId: user.id, deletedAt: null },
+    select: { model: true, systemPrompt: true },
+  });
+
   return Response.json({
     id,
-    model: parsed.model || "openrouter/free",
-    systemPrompt: parsed.systemPrompt ?? "",
+    model: current?.model || "openrouter/free",
+    systemPrompt: current?.systemPrompt ?? "",
   });
 }

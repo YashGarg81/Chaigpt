@@ -92,7 +92,7 @@ export async function extractWithTavily(
   const { value, cacheHit, cachedAt } = await withRealtimeCache<NormalizedExtractData>(
     cacheKey,
     TAVILY_EXTRACT_TTL_SECONDS,
-    async () => {
+    async (signal) => {
       const raw = await executeGuardedProviderPostJson<TavilyExtractApiResponse>({
         policy: PROVIDER_POLICIES.tavily,
         operation: "extract",
@@ -108,7 +108,7 @@ export async function extractWithTavily(
         },
         costStatus: "ESTIMATED",
         costUsd: estimatedCostUsd,
-        ctx,
+        ctx: { ...ctx, signal },
       });
 
       if (!raw || !Array.isArray(raw.results)) {
@@ -147,7 +147,8 @@ export async function extractWithTavily(
         .filter((u): u is string => typeof u === "string");
 
       return { extracted, failedUrls };
-    }
+    },
+    { signal: ctx.signal, providerId: "tavily" }
   );
 
   return {

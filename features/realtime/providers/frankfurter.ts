@@ -154,7 +154,7 @@ export async function getFrankfurterExchangeRate(
     target: string;
     rate: number;
     rateDate: string;
-  }>(cacheKey, FX_CACHE_TTL_SECONDS, async () => {
+  }>(cacheKey, FX_CACHE_TTL_SECONDS, async (signal) => {
     const url = new URL(
       `https://${FRANKFURTER_HOST}/v2/rate/${from.toLowerCase()}/${to.toLowerCase()}`
     );
@@ -166,7 +166,7 @@ export async function getFrankfurterExchangeRate(
         operation,
         url: url.toString(),
         allowedHostnames: [FRANKFURTER_HOST],
-        ctx,
+        ctx: { ...ctx, signal },
       });
     } catch (error) {
       if (error instanceof RealtimeProviderError && error.httpStatus === 404) {
@@ -181,7 +181,7 @@ export async function getFrankfurterExchangeRate(
     }
 
     return normalizeFrankfurterRate(raw, from, to);
-  });
+  }, { signal: ctx.signal, providerId: "frankfurter" });
 
   if (
     !value ||

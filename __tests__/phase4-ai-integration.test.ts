@@ -68,8 +68,8 @@ describe("Phase 4 AI tool integration", () => {
       if (url.includes("api.open-meteo.com/v1/forecast")) {
         const request = new URL(url);
         return {
-          latitude: 48.137,
-          longitude: 11.575,
+          latitude: Number(request.searchParams.get("latitude")),
+          longitude: Number(request.searchParams.get("longitude")),
           timezone: request.searchParams.get("timezone"),
           current: {
             time: unix("2026-11-29T10:00:00Z"),
@@ -172,6 +172,26 @@ describe("Phase 4 AI tool integration", () => {
         },
       });
 
+      // "Weather near me": a device location supplied with the request is
+      // already validated server-side, so get_weather must accept it without a
+      // prior geocode_weather_location call.
+      const locationTools = getRegisteredChatTools({
+        userId: "phase4-tool-user",
+        conversationId: "phase4-tool-conversation",
+        currentLocation: {
+          latitude: 19.076,
+          longitude: 72.8777,
+          capturedAt: Date.now(),
+        },
+        requiresCurrentLocation: true,
+      });
+      const localWeather = await locationTools.get_weather.execute!(
+        { latitude: 19.076, longitude: 72.8777, timezone: "Asia/Kolkata" },
+        invocation("phase4-weather-current-location")
+      );
+      expect(localWeather).not.toMatchObject({ doNotFabricate: true });
+      expect(localWeather).toMatchObject({ provider: "open-meteo" });
+
       const currency = await tools.convert_currency.execute!(
         { from: "USD", to: "EUR", amount: 10 },
         invocation("phase4-currency")
@@ -201,7 +221,8 @@ describe("Phase 4 AI tool integration", () => {
           ],
         },
       });
-      expect(usageCount).toBe(4);
+      // geocode + weather + current-location weather + currency + directions
+      expect(usageCount).toBe(5);
     } finally {
       setRealtimeJsonTransportForTests(null);
       setRealtimeCacheRedisForTests(null);

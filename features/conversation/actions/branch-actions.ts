@@ -2,6 +2,7 @@
 
 import { requireUser } from "@/features/auth/action/require-user";
 import { prisma } from "@/lib/db";
+import { createStorageKey, storage } from "@/lib/storage";
 import { revalidatePath } from "next/cache";
 
 const MAX_EDIT_CHARS = 16_000;
@@ -106,8 +107,11 @@ export async function editMessageAndBranch(
       },
     });
 
+    // Map original message id -> id of the message copy in the new branch.
+    const idMap = new Map<string, string>();
+
     for (const ancestor of ancestors) {
-      await tx.message.create({
+      const created = await tx.message.create({
         data: {
           conversationId,
           branchId: branch.id,
@@ -120,6 +124,7 @@ export async function editMessageAndBranch(
           createdAt: ancestor.createdAt,
         },
       });
+      idMap.set(ancestor.id, created.id);
     }
 
     const editedMessage = await tx.message.create({
@@ -134,6 +139,54 @@ export async function editMessageAndBranch(
         parts: [{ type: "text", text: trimmed }],
       },
     });
+
+    // Map the edited source message to its replacement in the new branch too.
+    idMap.set(target.id, editedMessage.id);
+
+    // P0-07 (C): preserve attachments when forking a branch. Copy each
+    // attachment row onto the corresponding copied message, referencing a
+    // copied object under a new unique storage key so both branches work.
+    const sourceMessageIds = [...ancestors.map((a) => a.id), target.id];
+    const sourceAttachments = await tx.attachment.findMany({
+      where: {
+        conversationId,
+        messageId: { in: sourceMessageIds },
+        deletedAt: null,
+      },
+    });
+
+    for (const att of sourceAttachments) {
+      if (!att.messageId) continue;
+      const newMessageId = idMap.get(att.messageId);
+      if (!newMessageId) continue;
+      const newStorageKey = createStorageKey(att.ownerId, conversationId, att.fileExtension || "bin");
+      let objectCopied = false;
+      try {
+        const data = await storage.getObject(att.storageKey);
+        await storage.putObject(newStorageKey, data);
+        objectCopied = true;
+      } catch {
+        // Without a copied object we can't create a second unique row; skip
+        // rather than create a dangling reference.
+      }
+      if (!objectCopied) continue;
+      await tx.attachment.create({
+        data: {
+          ownerId: att.ownerId,
+          conversationId,
+          messageId: newMessageId,
+          originalName: att.originalName,
+          storageKey: newStorageKey,
+          mimeType: att.mimeType,
+          sizeBytes: att.sizeBytes,
+          fileExtension: att.fileExtension,
+          checksum: att.checksum,
+          processingStatus: att.processingStatus,
+          extractedText: att.extractedText,
+          metadata: att.metadata ?? undefined,
+        },
+      });
+    }
 
     await tx.conversation.update({
       where: { id: conversationId },
@@ -172,6 +225,19 @@ export async function switchConversationBranch(
     });
     if (!branch) {
       throw new Error("Branch not found");
+    }
+  }
+
+  // P0-06: refuse to switch branches while a generation is active on this
+  // conversation, so an in-flight response cannot be saved to the wrong branch.
+  const hasRedis = Boolean(
+    process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+  );
+  if (hasRedis) {
+    const { redis } = await import("@/lib/redis");
+    const locked = await redis.exists(`chat:lock:${conversationId}`).catch(() => 0);
+    if (locked) {
+      throw new Error("Cannot switch branches while a response is being generated.");
     }
   }
 
@@ -222,19 +288,36 @@ export async function listMessageVersions(
   }
 
   const rootId = target.parentMessageId ?? target.id;
-  const versions = await prisma.message.findMany({
+  const isAssistant = target.role === "ASSISTANT";
+  const branchId = target.branchId;
+  const candidates = await prisma.message.findMany({
     where: {
       conversationId,
       OR: [
         { id: rootId },
         { parentMessageId: rootId },
-        ...(target.role === "ASSISTANT"
-          ? [{ branchId: target.branchId, role: "ASSISTANT" as const }]
-          : []),
+        // Assistant regeneration marks prior answers superseded in-place.
+        ...(target.parentMessageId ? [{ id: target.parentMessageId }] : []),
+        ...(isAssistant && branchId ? [{ branchId, role: "ASSISTANT" as const, supersededAt: { not: null } }] : []),
       ],
     },
     orderBy: [{ versionNumber: "asc" }, { createdAt: "asc" }],
   });
+
+  // P0-07 (B): only include messages actually in THIS message's version
+  // chain, not unrelated assistant answers on the same branch.
+  const versions = isAssistant
+    ? candidates.filter((v) => {
+        const chained =
+          v.id === rootId ||
+          v.parentMessageId === rootId ||
+          (target.parentMessageId !== null && v.id === target.parentMessageId) ||
+          v.supersededAt !== null ||
+          v.id === target.id;
+        // Exclude unrelated active assistant messages on the branch.
+        return chained;
+      })
+    : candidates;
 
   return versions.map((v) => ({
     id: v.id,
@@ -278,17 +361,27 @@ export async function restoreMessageVersion(
   }
 
   if (versionMsg.role === "USER") {
-    const activeUserMsg = await prisma.message.findFirst({
+    // P0-07: restore THIS version's content onto THIS message's own version
+    // chain — not simply "the most recently active user message on the branch".
+    const rootId = versionMsg.parentMessageId ?? versionMsg.id;
+    const activeUserMessages = await prisma.message.findMany({
       where: {
         conversationId,
         branchId: conversation.activeBranchId,
         role: "USER",
         supersededAt: null,
       },
-      orderBy: { createdAt: "desc" },
+      orderBy: { createdAt: "asc" },
     });
-    const targetId = activeUserMsg?.id ?? versionMsg.id;
-    return editMessageAndBranch(conversationId, targetId, versionMsg.content);
+    const inChain = (m: { id: string; parentMessageId: string | null }) =>
+      m.id === versionMsg.id || m.id === rootId || m.parentMessageId === rootId || m.id === versionMsg.parentMessageId;
+    const target =
+      activeUserMessages.find(inChain) ??
+      activeUserMessages.find((m) => m.id === versionMsg.id);
+    if (!target) {
+      throw new Error("Cannot restore version: matching active user message not found on this branch");
+    }
+    return editMessageAndBranch(conversationId, target.id, versionMsg.content);
   }
 
   await prisma.$transaction(async (tx) => {

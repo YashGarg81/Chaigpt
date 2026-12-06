@@ -3,8 +3,14 @@
 import { useState } from "react";
 import Link from "next/link";
 import { TokenUsageCard } from "@/features/usage/components/token-usage-card";
-import { useTheme } from "next-themes";
+import { ContextStatusBanner } from "@/features/context/components/context-status-banner";
+import { useTheme } from "@/components/providers/theme-provider";
 import { SignOutButton } from "@clerk/nextjs";
+import { Phase7WorkspacePanel } from "./phase7-workspace-panel";
+import { Workstream7Studio } from "@/features/workstream7/components/workstream7-studio";
+import { Workstream8Studio } from "@/features/workstream8/components/workstream8-studio";
+import { PrivacyControlsPanel } from "@/features/workstream10/components/privacy-controls-panel";
+import { AdminControlsPanel } from "./admin-controls-panel";
 import {
   Activity,
   ArrowLeft,
@@ -13,13 +19,14 @@ import {
   Paperclip,
   Save,
   Settings,
+  Shield,
   User as UserIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { SUPPORTED_CHAT_MODELS } from "@/features/conversation/utils/chat-controls";
 import type { DashboardSummary } from "../actions/dashboard-actions";
 
-type TabId = "overview" | "profile" | "usage" | "account";
+type TabId = "overview" | "profile" | "usage" | "account" | "admin";
 
 export function DashboardView({ initialData }: { initialData: DashboardSummary }) {
   const { setTheme } = useTheme();
@@ -57,7 +64,7 @@ export function DashboardView({ initialData }: { initialData: DashboardSummary }
         setError(data.error || "Failed to save profile");
         return;
       }
-      setTheme(themePreference);
+      setTheme(themePreference as "system" | "light" | "dark");
       toast.success("Profile & preferences saved");
     } catch {
       setError("Network error while saving profile");
@@ -97,6 +104,9 @@ export function DashboardView({ initialData }: { initialData: DashboardSummary }
               { id: "profile", label: "Profile & Preferences", icon: UserIcon },
               { id: "usage", label: "Usage & Activity", icon: BarChart3 },
               { id: "account", label: "Account", icon: Settings },
+              ...(initialData.isAdmin
+                ? [{ id: "admin", label: "Admin", icon: Shield } as const]
+                : []),
             ] as const
           ).map(({ id, label, icon: Icon }) => (
             <button
@@ -117,7 +127,6 @@ export function DashboardView({ initialData }: { initialData: DashboardSummary }
 
         {activeTab === "overview" && (
           <div className="space-y-6">
-            <TokenUsageCard />
             <div className="rounded-xl border bg-card p-5">
               <h2 className="text-base font-semibold">Welcome back, {displayName}</h2>
               <p className="mt-1 text-sm text-muted-foreground">
@@ -280,6 +289,14 @@ export function DashboardView({ initialData }: { initialData: DashboardSummary }
 
         {activeTab === "usage" && (
           <div className="space-y-4 rounded-xl border bg-card p-5 text-sm">
+            <TokenUsageCard />
+            {initialData.recentConversations[0] ? (
+              <ContextStatusBanner
+                conversationId={initialData.recentConversations[0].id}
+                activeModel={initialData.recentConversations[0].model ?? defaultModel}
+                messageCount={0}
+              />
+            ) : null}
             <h2 className="text-base font-semibold">Model Usage Distribution</h2>
             {initialData.modelDistribution.length === 0 ? (
               <p className="text-muted-foreground">No conversation data yet.</p>
@@ -297,7 +314,8 @@ export function DashboardView({ initialData }: { initialData: DashboardSummary }
               </ul>
             )}
             <p className="text-xs text-muted-foreground">
-              Note: Token counts and billing costs are not stored in the database and are therefore not displayed.
+              Token usage and quota are tracked separately from conversation counts;
+              see the Token Usage card above.
             </p>
           </div>
         )}
@@ -327,6 +345,13 @@ export function DashboardView({ initialData }: { initialData: DashboardSummary }
             </SignOutButton>
           </div>
         )}
+
+        {initialData.isAdmin && activeTab === "admin" && <AdminControlsPanel />}
+
+        <Phase7WorkspacePanel />
+        <Workstream7Studio />
+        <Workstream8Studio />
+        <PrivacyControlsPanel />
       </div>
     </div>
   );

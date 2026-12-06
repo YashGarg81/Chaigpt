@@ -1,23 +1,34 @@
 "use client";
 
 import * as React from "react";
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
+  BotIcon,
+  CalendarClockIcon,
   FolderIcon,
   FolderPlusIcon,
   FileAudioIcon,
   LayoutDashboardIcon,
+  ImageIcon,
+  LibraryIcon,
+  LockIcon,
+  MapIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  PlugIcon,
   PlusIcon,
   RotateCcwIcon,
+  SettingsIcon,
   SearchIcon,
+  ShareIcon,
+  SunMoonIcon,
+  UserRoundIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
@@ -57,6 +68,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
+  SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -75,12 +87,29 @@ import {
   useUpdateConversation,
 } from "@/features/conversation/hooks/use-conversation";
 import { cn } from "@/lib/utils";
+import { ShareDialog } from "@/features/share/components/share-dialog";
 
 type Conversation = NonNullable<
   ReturnType<typeof useConversations>["data"]
 >[number];
 
 type SidebarView = "active" | "archived" | "trash";
+
+const upcomingDestinations = [
+  { href: "/agents", label: "Agents", icon: BotIcon },
+  { href: "/images", label: "Images", icon: ImageIcon },
+  { href: "/scheduled", label: "Scheduled", icon: CalendarClockIcon },
+  { href: "/library", label: "Library", icon: LibraryIcon },
+  { href: "/plugins", label: "Plugins", icon: PlugIcon },
+];
+
+const moreDestinations = [
+  { href: "/maps", label: "Maps", icon: MapIcon },
+  { href: "/audio", label: "Audio Intelligence", icon: FileAudioIcon },
+  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboardIcon },
+  { href: "/profile", label: "Profile", icon: UserRoundIcon },
+  { href: "/settings", label: "Settings", icon: SettingsIcon },
+];
 
 function groupConversationsByDate(items: Conversation[]) {
   const pinned: Conversation[] = [];
@@ -133,7 +162,9 @@ function groupConversationsByDate(items: Conversation[]) {
  */
 export function AppSidebar() {
   const pathname = usePathname();
-  const { setOpenMobile } = useSidebar();
+  const { isMobile, setOpenMobile, setOpen, state } = useSidebar();
+  const searchRef = React.useRef<HTMLInputElement>(null);
+  const searchTriggerRef = React.useRef<HTMLButtonElement>(null);
   const [view, setView] = React.useState<SidebarView>("active");
   const [selectedFolderId, setSelectedFolderId] = React.useState<string | null>(
     null
@@ -142,6 +173,14 @@ export function AppSidebar() {
   const [debouncedQuery, setDebouncedQuery] = React.useState("");
   const [newFolderOpen, setNewFolderOpen] = React.useState(false);
   const [newFolderName, setNewFolderName] = React.useState("");
+  const moreActive = moreDestinations.some(({ href }) =>
+    pathname === href || pathname.startsWith(`${href}/`)
+  );
+
+  function focusSearch() {
+    if (!isMobile && state === "collapsed") setOpen(true);
+    requestAnimationFrame(() => searchRef.current?.focus());
+  }
 
   React.useEffect(() => {
     const timer = setTimeout(() => {
@@ -190,290 +229,358 @@ export function AppSidebar() {
   }
 
   return (
-    <Sidebar collapsible="icon" variant="inset">
-      <SidebarHeader className="gap-2">
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              size="lg"
-              className="font-semibold tracking-tight"
-              render={<Link href="/" onClick={() => setOpenMobile(false)} />}
-            >
-              <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-sm text-primary-foreground">
-                C
-              </span>
-              <span>ChaiGPT</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-          <SidebarMenuItem>
-            <SidebarMenuButton
-              tooltip="New chat"
-              render={<Link href="/" onClick={() => setOpenMobile(false)} />}
-            >
-              <PlusIcon />
-              <span>New chat</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        </SidebarMenu>
+    <Sidebar collapsible="icon" className="border-sidebar-border">
+      <SidebarHeader className="shrink-0 flex-row items-center gap-0.5 group-data-[collapsible=icon]:flex-col">
+        <SidebarMenuButton
+          size="lg"
+          className="min-w-0 flex-1 font-semibold tracking-tight group-data-[collapsible=icon]:flex-none group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0!"
+          tooltip="ChaiGPT"
+          aria-label="ChaiGPT"
+          render={<Link href="/" prefetch={false} onNavigate={() => setOpenMobile(false)} />}
+        >
+          <span aria-hidden="true" className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-sm text-primary-foreground group-data-[collapsible=icon]:size-6">
+            C
+          </span>
+          <span className="group-data-[collapsible=icon]:hidden">ChaiGPT</span>
+        </SidebarMenuButton>
+        <SidebarMenuButton
+          ref={searchTriggerRef}
+          tooltip="Search chats"
+          aria-label="Search chats"
+          title="Search chats"
+          className="size-11 shrink-0 justify-center p-0 md:size-8"
+          onClick={focusSearch}
+        >
+          <SearchIcon />
+        </SidebarMenuButton>
+        <SidebarTrigger
+          id="app-sidebar-toggle"
+          aria-label={isMobile ? "Close navigation" : state === "collapsed" ? "Expand sidebar" : "Collapse sidebar"}
+          title={isMobile ? "Close navigation" : state === "collapsed" ? "Expand sidebar" : "Collapse sidebar"}
+          className="size-11 md:size-8"
+        />
+      </SidebarHeader>
+      <SidebarContent className="group-data-[collapsible=icon]:overflow-y-auto">
+        <SidebarHeader className="gap-2 [&_[data-sidebar=menu-button]]:max-md:min-h-11">
+          <nav aria-label="Main navigation">
+            <SidebarMenu>
+              <SidebarMenuItem>
+                <SidebarMenuButton
+                  tooltip="New chat"
+                  isActive={pathname === "/"}
+                  render={<Link href="/" prefetch={false} onNavigate={() => setOpenMobile(false)} aria-current={pathname === "/" ? "page" : undefined} />}
+                >
+                  <PlusIcon />
+                  <span>New chat</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+              {upcomingDestinations.map(({ href, label, icon: Icon }) => {
+                const active = pathname === href || pathname.startsWith(`${href}/`);
+                return (
+                <SidebarMenuItem key={label}>
+                  <SidebarMenuButton
+                    isActive={active}
+                    aria-current={active ? "page" : undefined}
+                    tooltip={label}
+                    render={<Link href={href} prefetch={false} onNavigate={() => setOpenMobile(false)} />}
+                  >
+                    <Icon />
+                    <span>{label}</span>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+                );
+              })}
+              <SidebarMenuItem>
+                <DropdownMenu>
+                  <DropdownMenuTrigger render={<SidebarMenuButton tooltip="More" isActive={moreActive} />}>
+                    <MoreHorizontalIcon />
+                    <span>More</span>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent side="bottom" align="start" className="w-48">
+                    {moreDestinations.map(({ href, label, icon: Icon }) => (
+                      <DropdownMenuItem
+                        key={href}
+                        render={<Link href={href} onNavigate={() => setOpenMobile(false)} />}
+                        aria-current={pathname === href || pathname.startsWith(`${href}/`) ? "page" : undefined}
+                        className="aria-[current=page]:bg-accent"
+                      >
+                        <Icon />
+                        {label}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </SidebarMenuItem>
+            </SidebarMenu>
+          </nav>
 
-        <div className="relative px-1 group-data-[collapsible=icon]:hidden">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="Search chats…"
-            aria-label="Search conversations"
-            className="h-8 pr-7 pl-8 text-xs"
-          />
-          {searchInput ? (
-            <button
-              type="button"
-              onClick={() => {
+          <div className="relative px-1 group-data-[collapsible=icon]:hidden">
+            <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              ref={searchRef}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== "Escape") return;
+                e.preventDefault();
+                e.stopPropagation();
                 setSearchInput("");
                 setDebouncedQuery("");
+                searchTriggerRef.current?.focus();
               }}
-              aria-label="Clear search"
-              className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-            >
-              <XIcon className="size-3.5" />
-            </button>
-          ) : null}
-        </div>
-
-        <div
-          className="flex gap-1 px-1 group-data-[collapsible=icon]:hidden"
-          role="tablist"
-          aria-label="Conversation views"
-        >
-          {(
-            [
-              { id: "active", label: "Chats" },
-              { id: "archived", label: "Archived" },
-              { id: "trash", label: "Trash" },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={view === tab.id}
-              onClick={() => {
-                setView(tab.id);
-                if (tab.id !== "active") setSelectedFolderId(null);
-              }}
-              className={cn(
-                "flex-1 rounded-md px-2 py-1 text-xs font-medium transition-colors",
-                view === tab.id
-                  ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                  : "text-muted-foreground hover:bg-sidebar-accent/50"
-              )}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-      </SidebarHeader>
-
-      <SidebarContent>
-        {view === "active" && !debouncedQuery ? (
-          <SidebarGroup className="group-data-[collapsible=icon]:hidden">
-            <div className="flex items-center justify-between px-2">
-              <SidebarGroupLabel className="px-0">Folders</SidebarGroupLabel>
+              placeholder="Search chats…"
+              aria-label="Search conversations"
+              className="h-8 pr-7 pl-8 text-xs"
+            />
+            {searchInput ? (
               <button
                 type="button"
-                onClick={() => setNewFolderOpen(true)}
-                aria-label="New folder"
-                title="New folder"
-                className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                onClick={() => {
+                  setSearchInput("");
+                  setDebouncedQuery("");
+                }}
+                aria-label="Clear search"
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
               >
-                <FolderPlusIcon className="size-3.5" />
+                <XIcon className="size-3.5" />
               </button>
-            </div>
-            <SidebarGroupContent>
-              <div className="flex flex-wrap gap-1 px-2 pb-1">
+            ) : null}
+          </div>
+
+          <div
+            className="flex gap-1 px-1 group-data-[collapsible=icon]:hidden"
+            role="group"
+            aria-label="Conversation views"
+          >
+            {(
+              [
+                { id: "active", label: "Chats" },
+                { id: "archived", label: "Archived" },
+                { id: "trash", label: "Trash" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                aria-pressed={view === tab.id}
+                onClick={() => {
+                  setView(tab.id);
+                  if (tab.id !== "active") setSelectedFolderId(null);
+                }}
+                className={cn(
+                  "flex-1 rounded-md px-2 py-1 text-xs font-medium transition-colors",
+                  view === tab.id
+                    ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                    : "text-muted-foreground hover:bg-sidebar-accent/50"
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </SidebarHeader>
+
+        <div className="flex flex-col gap-2 group-data-[collapsible=icon]:hidden">
+          {view === "active" && !debouncedQuery ? (
+            <SidebarGroup className="group-data-[collapsible=icon]:hidden">
+              <div className="flex items-center justify-between px-2">
+                <SidebarGroupLabel className="px-0">Projects</SidebarGroupLabel>
                 <button
                   type="button"
-                  onClick={() => setSelectedFolderId(null)}
-                  className={cn(
-                    "rounded-md px-2 py-0.5 text-xs transition-colors",
-                    selectedFolderId === null
-                      ? "bg-primary text-primary-foreground"
-                      : "bg-muted/60 text-muted-foreground hover:bg-muted"
-                  )}
+                  onClick={() => setNewFolderOpen(true)}
+                  aria-label="New folder"
+                  title="New folder"
+                  className="rounded p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
                 >
-                  All
+                  <FolderPlusIcon className="size-3.5" />
                 </button>
-                {folders?.map((folder) => (
-                  <div
-                    key={folder.id}
-                    className="group/folder inline-flex items-center"
-                  >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSelectedFolderId(
-                          selectedFolderId === folder.id ? null : folder.id
-                        )
-                      }
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs transition-colors",
-                        selectedFolderId === folder.id
-                          ? "bg-primary text-primary-foreground"
-                          : "bg-muted/60 text-muted-foreground hover:bg-muted"
-                      )}
-                    >
-                      <FolderIcon className="size-3" />
-                      <span className="max-w-20 truncate">{folder.name}</span>
-                    </button>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger
-                        aria-label={`Folder ${folder.name} actions`}
-                        className="ml-0.5 rounded p-0.5 text-muted-foreground opacity-0 hover:text-foreground group-hover/folder:opacity-100 focus:opacity-100"
-                      >
-                        <MoreHorizontalIcon className="size-3" />
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="start">
-                        <DropdownMenuItem
-                          onClick={() => {
-                            const next = window.prompt(
-                              "Rename folder",
-                              folder.name
-                            );
-                            if (next && next.trim() !== folder.name) {
-                              renameFolder.mutate({
-                                id: folder.id,
-                                name: next,
-                              });
-                            }
-                          }}
-                        >
-                          <PencilIcon />
-                          Rename
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                          variant="destructive"
-                          onClick={() => {
-                            if (selectedFolderId === folder.id) {
-                              setSelectedFolderId(null);
-                            }
-                            deleteFolder.mutate(folder.id);
-                          }}
-                        >
-                          <Trash2Icon />
-                          Delete
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
-                ))}
               </div>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        ) : null}
+              <SidebarGroupContent>
+                <div className="flex flex-wrap gap-1 px-2 pb-1">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFolderId(null)}
+                    className={cn(
+                      "rounded-md px-2 py-0.5 text-xs transition-colors",
+                      selectedFolderId === null
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-muted/60 text-muted-foreground hover:bg-muted"
+                    )}
+                  >
+                    All
+                  </button>
+                  {folders?.map((folder) => (
+                    <div
+                      key={folder.id}
+                      className="group/folder inline-flex items-center"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedFolderId(
+                            selectedFolderId === folder.id ? null : folder.id
+                          )
+                        }
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs transition-colors",
+                          selectedFolderId === folder.id
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-muted/60 text-muted-foreground hover:bg-muted"
+                        )}
+                      >
+                        <FolderIcon className="size-3" />
+                        <span className="max-w-20 truncate">{folder.name}</span>
+                      </button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          aria-label={`Folder ${folder.name} actions`}
+                          className="ml-0.5 rounded p-0.5 text-muted-foreground opacity-0 hover:text-foreground group-hover/folder:opacity-100 focus:opacity-100"
+                        >
+                          <MoreHorizontalIcon className="size-3" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start">
+                          <DropdownMenuItem
+                            onClick={() => {
+                              const next = window.prompt(
+                                "Rename folder",
+                                folder.name
+                              );
+                              if (next && next.trim() !== folder.name) {
+                                renameFolder.mutate({
+                                  id: folder.id,
+                                  name: next,
+                                });
+                              }
+                            }}
+                          >
+                            <PencilIcon />
+                            Rename
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => {
+                              if (selectedFolderId === folder.id) {
+                                setSelectedFolderId(null);
+                              }
+                              deleteFolder.mutate(folder.id);
+                            }}
+                          >
+                            <Trash2Icon />
+                            Delete
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  ))}
+                </div>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          ) : null}
 
-        {debouncedQuery ? (
-          <SidebarGroup>
-            <SidebarGroupLabel>Search Results</SidebarGroupLabel>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                {isSearchError ? (
-                  <p className="px-2 py-1.5 text-xs text-destructive">
-                    Search failed. Please try again.
-                  </p>
-                ) : (
-                  <ChatList
-                    conversations={searchResults}
-                    isLoading={isSearching}
-                    activeId={activeId}
-                    emptyText="No matching chats"
-                    view={view}
-                    folders={folders ?? []}
-                  />
-                )}
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        ) : view === "active" ? (
-          isLoading ? (
+          {debouncedQuery ? (
             <SidebarGroup>
-              <SidebarGroupLabel>Chats</SidebarGroupLabel>
+              <SidebarGroupLabel>Search Results</SidebarGroupLabel>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {isSearchError ? (
+                    <p className="px-2 py-1.5 text-xs text-destructive">
+                      Search failed. Please try again.
+                    </p>
+                  ) : (
+                    <ChatList
+                      conversations={searchResults}
+                      isLoading={isSearching}
+                      activeId={activeId}
+                      emptyText="No matching chats"
+                      view={view}
+                      folders={folders ?? []}
+                    />
+                  )}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          ) : view === "active" ? (
+            isLoading ? (
+              <SidebarGroup>
+              <SidebarGroupLabel>Recent chats</SidebarGroupLabel>
+                <SidebarGroupContent>
+                  <SidebarMenu>
+                    <ChatList
+                      conversations={undefined}
+                      isLoading
+                      activeId={activeId}
+                      view="active"
+                      folders={folders ?? []}
+                    />
+                  </SidebarMenu>
+                </SidebarGroupContent>
+              </SidebarGroup>
+            ) : !filteredActive?.length ? (
+              <SidebarGroup>
+              <SidebarGroupLabel>Recent chats</SidebarGroupLabel>
+                <SidebarGroupContent>
+                  <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                    {selectedFolderId ? "No chats in this folder" : "No chats yet"}
+                  </p>
+                </SidebarGroupContent>
+              </SidebarGroup>
+            ) : (
+              groupConversationsByDate(filteredActive).map((group) => (
+                <SidebarGroup key={group.label}>
+                  <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
+                  <SidebarGroupContent>
+                    <SidebarMenu>
+                      {group.items.map((conversation) => (
+                        <ChatItem
+                          key={conversation.id}
+                          conversation={conversation}
+                          isActive={activeId === conversation.id}
+                          view="active"
+                          folders={folders ?? []}
+                        />
+                      ))}
+                    </SidebarMenu>
+                  </SidebarGroupContent>
+                </SidebarGroup>
+              ))
+            )
+          ) : view === "archived" ? (
+            <SidebarGroup>
+              <SidebarGroupLabel>Archived</SidebarGroupLabel>
               <SidebarGroupContent>
                 <SidebarMenu>
                   <ChatList
-                    conversations={undefined}
-                    isLoading
+                    conversations={archived}
+                    isLoading={isArchivedLoading}
                     activeId={activeId}
-                    view="active"
+                    emptyText="No archived chats"
+                    view="archived"
                     folders={folders ?? []}
                   />
                 </SidebarMenu>
               </SidebarGroupContent>
             </SidebarGroup>
-          ) : !filteredActive?.length ? (
+          ) : (
             <SidebarGroup>
-              <SidebarGroupLabel>Chats</SidebarGroupLabel>
+              <SidebarGroupLabel>Recently Deleted</SidebarGroupLabel>
               <SidebarGroupContent>
-                <p className="px-2 py-1.5 text-xs text-muted-foreground">
-                  {selectedFolderId ? "No chats in this folder" : "No chats yet"}
-                </p>
+                <SidebarMenu>
+                  <ChatList
+                    conversations={trash}
+                    isLoading={isTrashLoading}
+                    activeId={activeId}
+                    emptyText="Trash is empty"
+                    view="trash"
+                    folders={folders ?? []}
+                  />
+                </SidebarMenu>
               </SidebarGroupContent>
             </SidebarGroup>
-          ) : (
-            groupConversationsByDate(filteredActive).map((group) => (
-              <SidebarGroup key={group.label}>
-                <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
-                <SidebarGroupContent>
-                  <SidebarMenu>
-                    {group.items.map((conversation) => (
-                      <ChatItem
-                        key={conversation.id}
-                        conversation={conversation}
-                        isActive={activeId === conversation.id}
-                        view="active"
-                        folders={folders ?? []}
-                      />
-                    ))}
-                  </SidebarMenu>
-                </SidebarGroupContent>
-              </SidebarGroup>
-            ))
-          )
-        ) : view === "archived" ? (
-          <SidebarGroup>
-            <SidebarGroupLabel>Archived</SidebarGroupLabel>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                <ChatList
-                  conversations={archived}
-                  isLoading={isArchivedLoading}
-                  activeId={activeId}
-                  emptyText="No archived chats"
-                  view="archived"
-                  folders={folders ?? []}
-                />
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        ) : (
-          <SidebarGroup>
-            <SidebarGroupLabel>Recently Deleted</SidebarGroupLabel>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                <ChatList
-                  conversations={trash}
-                  isLoading={isTrashLoading}
-                  activeId={activeId}
-                  emptyText="Trash is empty"
-                  view="trash"
-                  folders={folders ?? []}
-                />
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        )}
+          )}
+        </div>
       </SidebarContent>
 
-      <SidebarFooter>
+      <SidebarFooter className="border-t border-sidebar-border">
         <SidebarFooterMenu />
       </SidebarFooter>
       <SidebarRail />
@@ -588,6 +695,7 @@ function ChatItem({
   const [renameOpen, setRenameOpen] = React.useState(false);
   const [titleInput, setTitleInput] = React.useState(conversation.title);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
+  const [shareOpen, setShareOpen] = React.useState(false);
 
   function handleRenameSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -619,7 +727,8 @@ function ChatItem({
             render={
               <Link
                 href={`/c/${conversation.id}`}
-                onClick={() => setOpenMobile(false)}
+                onNavigate={() => setOpenMobile(false)}
+                aria-current={isActive ? "page" : undefined}
               />
             }
             className={cn(isActive && "font-medium")}
@@ -643,7 +752,7 @@ function ChatItem({
             <MoreHorizontalIcon />
             <span className="sr-only">Chat actions</span>
           </DropdownMenuTrigger>
-          <DropdownMenuContent side="right" align="start">
+          <DropdownMenuContent side="right" align="start" className="w-56 rounded-2xl border-border/80 bg-popover p-2 shadow-xl">
             {view === "trash" ? (
               <>
                 <DropdownMenuItem
@@ -681,15 +790,6 @@ function ChatItem({
             ) : (
               <>
                 <DropdownMenuItem
-                  onClick={() => {
-                    setTitleInput(conversation.title);
-                    setRenameOpen(true);
-                  }}
-                >
-                  <PencilIcon />
-                  Rename
-                </DropdownMenuItem>
-                <DropdownMenuItem
                   onClick={() =>
                     updateConversation.mutate({
                       id: conversation.id,
@@ -699,6 +799,23 @@ function ChatItem({
                 >
                   {conversation.isPinned ? <PinOffIcon /> : <PinIcon />}
                   {conversation.isPinned ? "Unpin" : "Pin"}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onClick={() => {
+                    setTitleInput(conversation.title);
+                    setRenameOpen(true);
+                  }}
+                >
+                  <PencilIcon />
+                  Rename
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setShareOpen(true)}>
+                  <ShareIcon />
+                  Share
+                </DropdownMenuItem>
+                <DropdownMenuItem disabled title="Conversation locking is not available yet">
+                  <LockIcon />
+                  Lock
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={() =>
@@ -714,7 +831,7 @@ function ChatItem({
                 <DropdownMenuSub>
                   <DropdownMenuSubTrigger>
                     <FolderIcon />
-                    Move to folder
+                    Move to project
                   </DropdownMenuSubTrigger>
                   <DropdownMenuSubContent>
                     <DropdownMenuItem
@@ -834,6 +951,12 @@ function ChatItem({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ShareDialog
+        conversationId={conversation.id}
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+      />
     </>
   );
 }
@@ -841,42 +964,26 @@ function ChatItem({
 /** Footer menu with theme toggle and Clerk user account button. */
 function SidebarFooterMenu() {
   const { resolvedTheme, setTheme } = useTheme();
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-  const { isLoaded, isSignedIn } = useUser();
+  // `mounted` is false during SSR/first render and true after hydration,
+  // without setting state synchronously inside an effect.
+  const mounted = useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false
+  );
+  const { isLoaded, isSignedIn, user } = useUser();
 
   return (
     <SidebarMenu>
       <SidebarMenuItem>
-        <Link
-          href="/audio"
-          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium hover:bg-muted"
-        >
-          <FileAudioIcon className="h-4 w-4" />
-          <span>Audio Intelligence</span>
-        </Link>
-      </SidebarMenuItem>
-      <SidebarMenuItem>
-        <Link
-          href="/dashboard"
-          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium hover:bg-muted"
-        >
-          <LayoutDashboardIcon className="h-4 w-4" />
-          <span>Dashboard</span>
-        </Link>
-      </SidebarMenuItem>
-      <SidebarMenuItem>
-        <Button
+        <SidebarMenuButton
           type="button"
-          variant="ghost"
-          size="sm"
-          className="w-full justify-start"
+          tooltip="Toggle theme"
           onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
         >
-          Toggle theme
-        </Button>
+          <SunMoonIcon />
+          <span>Toggle theme</span>
+        </SidebarMenuButton>
       </SidebarMenuItem>
       <SidebarMenuItem>
         <div className="flex items-center gap-2 px-1 py-1.5">
@@ -903,7 +1010,7 @@ function SidebarFooterMenu() {
             </SignInButton>
           )}
           <span className="truncate text-sm text-muted-foreground group-data-[collapsible=icon]:hidden">
-            Account
+            {user?.fullName || "Account"}
           </span>
         </div>
       </SidebarMenuItem>

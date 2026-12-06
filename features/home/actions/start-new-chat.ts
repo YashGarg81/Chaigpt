@@ -2,6 +2,7 @@
 
 import { requireUser } from "@/features/auth/action/require-user";
 import { prisma } from "@/lib/db";
+import { resolveDefaultModel } from "@/features/conversation/utils/default-model";
 
 
 /**
@@ -15,7 +16,8 @@ export async function startNewChat(){
     const conversation = await prisma.conversation.create({
         data:{
             userId:user.id,
-            title:"New Chat"
+            title:"New Chat",
+            model: resolveDefaultModel(user.defaultModel),
         }
     });
 

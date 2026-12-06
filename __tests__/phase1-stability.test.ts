@@ -396,6 +396,11 @@ describe("Phase 1: Foundation & Stability", () => {
   });
 
   it("11. API rate limiting: enforces per-user limits, independent users, expired windows, and Redis fail-closed", async () => {
+    const prevRedisUrl = process.env.UPSTASH_REDIS_REST_URL;
+    const prevRedisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+
     const keyA = `test-rate-a-${Date.now()}`;
     const keyB = `test-rate-b-${Date.now()}`;
     expect((await checkRateLimit(keyA, 2, 60_000)).allowed).toBe(true);
@@ -416,13 +421,29 @@ describe("Phase 1: Foundation & Stability", () => {
     // Redis configured but unreachable -> fail-closed
     process.env.UPSTASH_REDIS_REST_URL = "http://127.0.0.1:59999";
     process.env.UPSTASH_REDIS_REST_TOKEN = "test-token";
+    const originalFetch = globalThis.fetch;
     try {
       const failed = await checkRateLimit(keyA, 2, 60_000);
       expect(failed.allowed).toBe(false);
       expect(failed.unavailable).toBe(true);
+      globalThis.fetch = Object.assign(async () => Response.json([]), {
+        preconnect: originalFetch.preconnect,
+      });
+      const malformed = await checkRateLimit(keyA, 2, 60_000);
+      expect(malformed.allowed).toBe(false);
+      expect(malformed.unavailable).toBe(true);
     } finally {
-      delete process.env.UPSTASH_REDIS_REST_URL;
-      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      globalThis.fetch = originalFetch;
+      if (prevRedisUrl === undefined) {
+        delete process.env.UPSTASH_REDIS_REST_URL;
+      } else {
+        process.env.UPSTASH_REDIS_REST_URL = prevRedisUrl;
+      }
+      if (prevRedisToken === undefined) {
+        delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      } else {
+        process.env.UPSTASH_REDIS_REST_TOKEN = prevRedisToken;
+      }
     }
   });
 

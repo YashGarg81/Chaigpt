@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { redis as defaultRedis } from "@/lib/redis";
+import { RealtimeProviderError } from "./types";
 
 let cacheRedis: Pick<typeof defaultRedis, "get" | "set" | "del"> = defaultRedis;
 let cacheNow = () => Date.now();
@@ -20,7 +21,13 @@ export interface CacheEnvelope<T> {
   ttlSeconds: number;
 }
 
-const inFlight = new Map<string, Promise<unknown>>();
+interface InFlight<T> {
+  controller: AbortController;
+  work: Promise<T>;
+  callers: number;
+}
+
+const inFlight = new Map<string, InFlight<unknown>>();
 
 /**
  * Builds a namespaced, collision-resistant cache key.
@@ -107,35 +114,62 @@ export async function invalidateRealtimeCacheKey(key: string): Promise<void> {
 export async function withRealtimeCache<T>(
   key: string,
   ttlSeconds: number,
-  fetcher: () => Promise<T>,
-  options: { forceRefresh?: boolean } = {}
+  fetcher: (signal?: AbortSignal) => Promise<T>,
+  options: { forceRefresh?: boolean; signal?: AbortSignal; providerId?: string } = {}
 ): Promise<{ value: T; cacheHit: boolean; cachedAt?: string }> {
+  const { signal } = options;
+  const cancellationError = () => options.providerId
+    ? new RealtimeProviderError("PROVIDER_UNAVAILABLE", options.providerId, "Provider request was aborted", { transient: false })
+    : signal?.reason;
+  if (signal?.aborted) throw cancellationError();
   if (options.forceRefresh) {
-    return { value: await fetcher(), cacheHit: false };
+    return { value: await fetcher(signal), cacheHit: false };
   }
 
   const existing = await getCachedRealtimeValue<T>(key);
+  if (signal?.aborted) throw cancellationError();
   if (existing) {
     return { value: existing.value, cacheHit: true, cachedAt: existing.cachedAt };
   }
 
-  const pending = inFlight.get(key) as Promise<T> | undefined;
-  if (pending) {
-    const value = await pending;
-    return { value, cacheHit: false };
+  let entry = inFlight.get(key) as InFlight<T> | undefined;
+  if (!entry) {
+    const controller = new AbortController();
+    const work = Promise.resolve().then(async () => {
+      controller.signal.throwIfAborted();
+      const value = await fetcher(controller.signal);
+      controller.signal.throwIfAborted();
+      await setCachedRealtimeValue(key, value, ttlSeconds);
+      return value;
+    });
+    const created = { controller, work, callers: 0 };
+    entry = created;
+    inFlight.set(key, created);
+    const cleanup = () => {
+      if (inFlight.get(key) === created) inFlight.delete(key);
+    };
+    void work.then(cleanup, cleanup);
   }
 
-  const work = (async () => {
-    const value = await fetcher();
-    await setCachedRealtimeValue(key, value, ttlSeconds);
-    return value;
-  })();
-
-  inFlight.set(key, work);
+  entry.callers++;
+  let onAbort: (() => void) | undefined;
   try {
-    const value = await work;
+    const value = await (signal
+      ? Promise.race([
+          entry.work,
+          new Promise<never>((_, reject) => {
+            onAbort = () => reject(cancellationError());
+            signal.addEventListener("abort", onAbort, { once: true });
+          }),
+        ])
+      : entry.work);
     return { value, cacheHit: false };
   } finally {
-    inFlight.delete(key);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+    entry.callers--;
+    if (entry.callers === 0 && inFlight.get(key) === entry) {
+      inFlight.delete(key);
+      entry.controller.abort();
+    }
   }
 }

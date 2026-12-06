@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import { auth } from "@clerk/nextjs/server";
 import { requireUser } from "@/features/auth/action/require-user";
-import { validateAudioUpload } from "@/features/audio/utils/validation";
+import {
+  MAX_AUDIO_SIZE_BYTES,
+  validateAudioUpload,
+} from "@/features/audio/utils/validation";
 import { prisma } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { storage } from "@/lib/storage";
@@ -10,7 +13,22 @@ export async function POST(req: Request) {
   await auth.protect();
   const user = await requireUser();
 
+  // Reject oversized multipart requests before formData buffers the body.
+  const contentLength = Number(req.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_AUDIO_SIZE_BYTES + 1_048_576) {
+    return Response.json(
+      { error: `Audio file exceeds ${MAX_AUDIO_SIZE_BYTES} bytes.` },
+      { status: 413 }
+    );
+  }
+
   const rate = await checkRateLimit(`audio:upload:${user.id}`, 10, 60_000);
+  if (rate.unavailable) {
+    return Response.json(
+      { error: "Upload service temporarily unavailable." },
+      { status: 503, headers: { "Retry-After": String(rate.retryAfterSeconds) } }
+    );
+  }
   if (!rate.allowed) {
     return Response.json(
       { error: "Too many audio uploads. Please try again later." },
@@ -28,6 +46,13 @@ export async function POST(req: Request) {
   const file = formData.get("file");
   if (!(file instanceof File)) {
     return Response.json({ error: "Audio file is required" }, { status: 400 });
+  }
+  // 5.1: reject oversize before buffering the whole upload into memory.
+  if (file.size > MAX_AUDIO_SIZE_BYTES) {
+    return Response.json(
+      { error: `Audio file exceeds ${MAX_AUDIO_SIZE_BYTES} bytes.` },
+      { status: 413 }
+    );
   }
 
   const bytes = new Uint8Array(await file.arrayBuffer());

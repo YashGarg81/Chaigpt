@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Lock, Share2, AlertCircle } from "lucide-react";
 import { Streamdown } from "streamdown";
 
@@ -29,6 +30,36 @@ export function SharedConversationView({ token }: { token: string }) {
   const [password, setPassword] = useState("");
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<SharedSnapshot | null>(null);
+  const [continuing, setContinuing] = useState(false);
+  const [continueError, setContinueError] = useState<string | null>(null);
+  const router = useRouter();
+
+  async function handleContinue() {
+    setContinuing(true);
+    setContinueError(null);
+    try {
+      const res = await fetch(`/api/share/${encodeURIComponent(token)}/continue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: password || undefined }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        // Not authenticated (Clerk). Send user to sign in; return here after.
+        router.push(`/sign-in?redirect_url=${encodeURIComponent(`/share/${token}`)}`);
+        return;
+      }
+      if (!res.ok) {
+        setContinueError(data.error || "Could not create your conversation.");
+        return;
+      }
+      router.push(`/c/${data.conversationId}`);
+    } catch {
+      setContinueError("Could not create your conversation.");
+    } finally {
+      setContinuing(false);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -137,6 +168,9 @@ export function SharedConversationView({ token }: { token: string }) {
 
   return (
     <div className="min-h-screen bg-background text-foreground">
+      <div className="border-b border-primary/20 bg-primary/5 px-5 py-2.5 text-center text-xs text-muted-foreground">
+        This is a read-only copy of a shared ChaiGPT chat. It will not be added to your memory.
+      </div>
       <header className="border-b bg-card/50">
         <div className="mx-auto flex max-w-[880px] items-center justify-between px-5 py-4 md:px-8">
           <div>
@@ -145,6 +179,20 @@ export function SharedConversationView({ token }: { token: string }) {
               <span>Read-only shared snapshot</span>
             </div>
             <h1 className="mt-1 text-lg font-semibold">{snapshot.title}</h1>
+          </div>
+          <div className="flex flex-col items-end gap-1">
+            <button
+              type="button"
+              onClick={handleContinue}
+              disabled={continuing}
+              aria-label="Continue this conversation"
+              className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-60"
+            >
+              {continuing ? "Creating…" : "Continue this conversation"}
+            </button>
+            {continueError ? (
+              <span role="alert" className="text-xs text-destructive">{continueError}</span>
+            ) : null}
           </div>
         </div>
       </header>

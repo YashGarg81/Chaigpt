@@ -1,14 +1,15 @@
 import { sanitizeUntrustedText } from "@/features/context/utils/security";
 import { PROVIDER_POLICIES } from "@/features/tools/utils/provider-policy";
+import { PINNED_HTTP_NO_CONTENT } from "@/features/search/utils/web-search";
 import { buildRealtimeCacheKey, withRealtimeCache } from "../cache";
-import { executeGuardedProviderGetJson, executeGuardedProviderPostJson } from "../http";
+import { executeGuardedProviderBodylessJson, executeGuardedProviderGetJson, executeGuardedProviderPostJson, executeGuardedProviderWriteJson } from "../http";
 import {
   RealtimeProviderError,
   type NormalizedRealtimeResult,
   type RealtimeProviderRequest,
 } from "../types";
 
-const OLA_MAPS_HOST = "api.olamaps.io";
+export const OLA_MAPS_HOST = "api.olamaps.io";
 const PLACE_ID_RE = /^[A-Za-z0-9:_-]{3,160}$/;
 const MAX_MATRIX_PAIRS = 50;
 const MAX_ROUTE_POLYLINE_LENGTH = 100_000;
@@ -35,7 +36,7 @@ type OlaDirectionsRouteResponse = {
   legs?: OlaDirectionsLegResponse[];
 };
 
-function getOlaMapsHeaders(): Record<string, string> {
+export function getOlaMapsHeaders(): Record<string, string> {
   // Resolve the application origin. In development we fall back to localhost.
   // In production the environment variable NEXT_PUBLIC_APP_URL must be set and be a valid URL.
   const rawOrigin = process.env.NEXT_PUBLIC_APP_URL?.trim();
@@ -68,7 +69,20 @@ function getOlaMapsHeaders(): Record<string, string> {
   return { Origin: origin, Referer: `${origin}/` };
 }
 
-function getOlaMapsApiKey(): string {
+export function getOlaMapsProjectId(): string {
+  const projectId = process.env.OLA_MAPS_PROJECT_ID?.trim();
+  if (!projectId) {
+    throw new RealtimeProviderError(
+      "AUTH_CONFIG_ERROR",
+      "ola-maps",
+      "OLA_MAPS_PROJECT_ID is not configured",
+      { transient: false }
+    );
+  }
+  return projectId;
+}
+
+export function getOlaMapsApiKey(): string {
   const key = process.env.OLA_MAPS_API_KEY?.trim();
   if (!key) {
     throw new RealtimeProviderError(
@@ -111,6 +125,26 @@ function normalizeCoordinates(
     return null;
   }
   return { latitude, longitude };
+}
+
+/**
+ * Ola Maps omits `name` on nearby-search and text-search predictions for many
+ * POIs (all metro stations, for example) while still returning the full
+ * formatted address. Rendering those as "Unknown" shipped unusable results, so
+ * fall back to the first address segment, which carries the POI name.
+ */
+function deriveOlaPlaceName(...candidates: unknown[]): string {
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const cleaned = sanitizeUntrustedText(candidate).trim();
+    if (cleaned && cleaned.toLowerCase() !== "unknown") return cleaned;
+  }
+  return "Unknown";
+}
+
+function firstAddressSegment(address: unknown): string {
+  if (typeof address !== "string") return "";
+  return address.split(",")[0]?.trim() ?? "";
 }
 
 function decodeRoutePolyline(
@@ -219,6 +253,8 @@ export interface OlaPlaceItem {
   latitude: number | null;
   longitude: number | null;
   types: string[];
+  /** Straight-line distance from the search origin; nearby search only. */
+  distanceMeters?: number | null;
 }
 
 export async function olaPlacesTextSearch(
@@ -251,7 +287,7 @@ export async function olaPlacesTextSearch(
     maxResults,
   });
 
-  const { value, cacheHit, cachedAt } = await withRealtimeCache(cacheKey, 600, async () => {
+  const { value, cacheHit, cachedAt } = await withRealtimeCache(cacheKey, 600, async (signal) => {
     const params = new URLSearchParams({ input: query, api_key: apiKey });
     if (input.latitude !== undefined && input.longitude !== undefined) {
       params.set("location", `${input.latitude},${input.longitude}`);
@@ -271,7 +307,7 @@ export async function olaPlacesTextSearch(
       url: `https://${OLA_MAPS_HOST}/places/v1/textsearch?${params.toString()}`,
       allowedHostnames: [OLA_MAPS_HOST],
       headers: getOlaMapsHeaders(),
-      ctx,
+      ctx: { ...ctx, signal },
     });
     const status = String(raw?.status ?? "").toLowerCase();
     const errorMessage = typeof raw?.error_message === "string" ? raw.error_message.trim() : "";
@@ -297,10 +333,11 @@ export async function olaPlacesTextSearch(
         geo?.location?.lat,
         geo?.location?.lng
       );
+      const address = String(p.formatted_address ?? p.description ?? "");
       return {
         placeId: sanitizeUntrustedText(String(p.place_id ?? "")),
-        name: sanitizeUntrustedText(String(p.name ?? sf?.main_text ?? "Unknown")),
-        address: sanitizeUntrustedText(String(p.formatted_address ?? p.description ?? "")),
+        name: deriveOlaPlaceName(p.name, sf?.main_text, firstAddressSegment(address)),
+        address: sanitizeUntrustedText(address),
         latitude: coordinates?.latitude ?? null,
         longitude: coordinates?.longitude ?? null,
         types: Array.isArray(p.types) ? p.types.map((t) => sanitizeUntrustedText(String(t))) : [],
@@ -329,7 +366,7 @@ export async function olaPlacesTextSearch(
         url: `https://${OLA_MAPS_HOST}/places/v1/nearbysearch?${nbParams.toString()}`,
         allowedHostnames: [OLA_MAPS_HOST],
         headers: getOlaMapsHeaders(),
-        ctx,
+        ctx: { ...ctx, signal },
       });
       const nbStatus = String(nbRaw?.status ?? "").toLowerCase();
       if (nbStatus === "ok" || nbStatus === "success") {
@@ -340,10 +377,11 @@ export async function olaPlacesTextSearch(
             geo?.location?.lat,
             geo?.location?.lng
           );
+          const nbAddress = String(p.formatted_address ?? p.description ?? "");
           return {
             placeId: sanitizeUntrustedText(String(p.place_id ?? "")),
-            name: sanitizeUntrustedText(String(p.name ?? "Unknown")),
-            address: sanitizeUntrustedText(String(p.formatted_address ?? p.description ?? "")),
+            name: deriveOlaPlaceName(p.name, firstAddressSegment(nbAddress)),
+            address: sanitizeUntrustedText(nbAddress),
             latitude: coordinates?.latitude ?? null,
             longitude: coordinates?.longitude ?? null,
             types: Array.isArray(p.types) ? p.types.map((t) => sanitizeUntrustedText(String(t))) : [],
@@ -356,7 +394,7 @@ export async function olaPlacesTextSearch(
     }
 
     return { query, places: textPlaces, infoMessages };
-  }, { forceRefresh: input.forceLive });
+  }, { forceRefresh: input.forceLive, signal: ctx.signal, providerId: "ola-maps" });
 
   const warnings: string[] = [];
   if (value.places.length === 0) {
@@ -404,7 +442,7 @@ export async function olaPlacesNearbySearch(
     maxResults,
   });
 
-  const { value, cacheHit, cachedAt } = await withRealtimeCache(cacheKey, 600, async () => {
+  const { value, cacheHit, cachedAt } = await withRealtimeCache(cacheKey, 600, async (signal) => {
     const params = new URLSearchParams({
       layers: "venue",
       location: `${input.latitude},${input.longitude}`,
@@ -424,7 +462,7 @@ export async function olaPlacesNearbySearch(
       url: `https://${OLA_MAPS_HOST}/places/v1/nearbysearch?${params.toString()}`,
       allowedHostnames: [OLA_MAPS_HOST],
       headers: getOlaMapsHeaders(),
-      ctx,
+      ctx: { ...ctx, signal },
     });
     const status = String(raw?.status ?? "").toLowerCase();
     const errorMessage = typeof raw?.error_message === "string" ? raw.error_message.trim() : "";
@@ -436,24 +474,46 @@ export async function olaPlacesNearbySearch(
         { transient: true }
       );
     }
-    const list = (raw?.predictions ?? []).slice(0, maxResults);
+    const list = raw?.predictions ?? [];
     const places: OlaPlaceItem[] = list.map((p) => {
       const geo = p.geometry as { location?: { lat?: number; lng?: number } } | undefined;
       const coordinates = normalizeCoordinates(
         geo?.location?.lat,
         geo?.location?.lng
       );
+      const nearbyAddress = String(p.formatted_address ?? p.description ?? "");
+      // Ola's nearby search answers from its autocomplete index: results carry
+      // `distance_meters` but no `geometry`, so coordinates are absent. Keep
+      // the distance — dropping it left every result with nothing locational.
+      const nearbyDistance =
+        typeof p.distance_meters === "number" && Number.isFinite(p.distance_meters)
+          ? p.distance_meters
+          : null;
+      const structured = p.structured_formatting as { main_text?: unknown } | undefined;
       return {
         placeId: sanitizeUntrustedText(String(p.place_id ?? "")),
-        name: sanitizeUntrustedText(String(p.name ?? "Unknown")),
-        address: sanitizeUntrustedText(String(p.formatted_address ?? p.description ?? "")),
+        name: deriveOlaPlaceName(
+          [p.name, structured?.main_text]
+            .map((v) => (typeof v === "string" ? v.trim() : ""))
+            .find((v) => v.length > 0) || undefined,
+          firstAddressSegment(nearbyAddress)
+        ),
+        address: sanitizeUntrustedText(nearbyAddress),
         latitude: coordinates?.latitude ?? null,
         longitude: coordinates?.longitude ?? null,
         types: Array.isArray(p.types) ? p.types.map((t) => sanitizeUntrustedText(String(t))) : [],
+        distanceMeters: nearbyDistance,
       };
     });
-    return { places };
-  }, { forceRefresh: input.forceLive });
+    // "Nearby" must mean nearest first. Ola returns its index order, which is
+    // not distance-sorted; sort before truncating so the closest results win.
+    places.sort(
+      (a, b) =>
+        (a.distanceMeters ?? Number.POSITIVE_INFINITY) -
+        (b.distanceMeters ?? Number.POSITIVE_INFINITY)
+    );
+    return { places: places.slice(0, maxResults) };
+  }, { forceRefresh: input.forceLive, signal: ctx.signal, providerId: "ola-maps" });
 
   const warnings: string[] = [];
   if (value.places.length === 0) {
@@ -517,6 +577,14 @@ export async function olaPlaceDetails(
   placeId: string,
   ctx: RealtimeProviderRequest
 ): Promise<NormalizedRealtimeResult<OlaPlaceItem>> {
+  return fetchOlaPlaceDetails(placeId, ctx, false);
+}
+
+async function fetchOlaPlaceDetails(
+  placeId: string,
+  ctx: RealtimeProviderRequest,
+  advanced: boolean
+): Promise<NormalizedRealtimeResult<OlaPlaceItem>> {
   const apiKey = getOlaMapsApiKey();
   const cleanId = typeof placeId === "string" ? placeId.trim() : "";
   if (!PLACE_ID_RE.test(cleanId)) {
@@ -525,14 +593,18 @@ export async function olaPlaceDetails(
     });
   }
   const params = new URLSearchParams({ place_id: cleanId, api_key: apiKey });
+  const operation = advanced ? "advanced_place_details" : "place_details";
   const raw = await executeGuardedProviderGetJson<{ result?: Record<string, unknown> }>({
     policy: PROVIDER_POLICIES["ola-maps"],
-    operation: "place_details",
-    url: `https://${OLA_MAPS_HOST}/places/v1/details?${params.toString()}`,
+    operation,
+    url: `https://${OLA_MAPS_HOST}/places/v1/details${advanced ? "/advanced" : ""}?${params.toString()}`,
     allowedHostnames: [OLA_MAPS_HOST],
     headers: getOlaMapsHeaders(),
     ctx,
   });
+  if (advanced && (!raw?.result || typeof raw.result !== "object" || Array.isArray(raw.result))) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps advanced details returned an unrecognized response");
+  }
   const r = raw?.result ?? {};
   const geo = r.geometry as { location?: { lat?: number; lng?: number } } | undefined;
   const coordinates = normalizeCoordinates(
@@ -541,10 +613,10 @@ export async function olaPlaceDetails(
   );
   return {
     provider: "ola-maps",
-    operation: "place_details",
+    operation,
     data: {
       placeId: cleanId,
-      name: sanitizeUntrustedText(String(r.name ?? "Unknown")),
+      name: deriveOlaPlaceName(r.name, firstAddressSegment(r.formatted_address)),
       address: sanitizeUntrustedText(String(r.formatted_address ?? "")),
       latitude: coordinates?.latitude ?? null,
       longitude: coordinates?.longitude ?? null,
@@ -753,6 +825,7 @@ export async function olaDirections(
     destLat: number;
     destLng: number;
     mode?: string;
+    waypoints?: Array<{ latitude: number; longitude: number }>;
   },
   ctx: RealtimeProviderRequest
 ): Promise<
@@ -781,6 +854,26 @@ export async function olaDirections(
   const apiKey = getOlaMapsApiKey();
   validateLatLng(input.originLat, input.originLng);
   validateLatLng(input.destLat, input.destLng);
+  const waypoints = input.waypoints ?? [];
+  if (!Array.isArray(waypoints) || waypoints.length > 25) {
+    throw new RealtimeProviderError(
+      "INVALID_INPUT",
+      "ola-maps",
+      "Directions accept at most 25 waypoints",
+      { transient: false }
+    );
+  }
+  for (const waypoint of waypoints) {
+    if (!waypoint || typeof waypoint !== "object") {
+      throw new RealtimeProviderError(
+        "INVALID_INPUT",
+        "ola-maps",
+        "Each waypoint must contain latitude and longitude",
+        { transient: false }
+      );
+    }
+    validateLatLng(waypoint.latitude, waypoint.longitude);
+  }
   const mode = input.mode ?? "driving";
   if (
     mode !== "driving" &&
@@ -799,8 +892,17 @@ export async function olaDirections(
     origin: `${input.originLat},${input.originLng}`,
     destination: `${input.destLat},${input.destLng}`,
     mode,
+    alternatives: "true",
+    steps: "true",
+    overview: "full",
     api_key: apiKey,
   });
+  if (waypoints.length > 0) {
+    params.set(
+      "waypoints",
+      waypoints.map((waypoint) => `${waypoint.latitude},${waypoint.longitude}`).join("|")
+    );
+  }
   const raw = await executeGuardedProviderPostJson<{
     routes?: OlaDirectionsRouteResponse[];
   }>({
@@ -814,19 +916,33 @@ export async function olaDirections(
   });
   const routes = raw?.routes ?? [];
   const routeLegs = routes[0]?.legs ?? [];
-  const leg = routeLegs[0];
+  if (routeLegs.length === 0) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "No route found");
+  }
+  const legDistances = routeLegs.map((routeLeg) => routeLeg.distance);
+  const legDurations = routeLegs.map((routeLeg) => routeLeg.duration);
   if (
-    typeof leg?.distance !== "number" ||
-    !Number.isFinite(leg.distance) ||
-    leg.distance < 0 ||
-    typeof leg?.duration !== "number" ||
-    !Number.isFinite(leg.duration) ||
-    leg.duration < 0
+    legDistances.some(
+      (distance) =>
+        typeof distance !== "number" || !Number.isFinite(distance) || distance < 0
+    ) ||
+    legDurations.some(
+      (duration) =>
+        typeof duration !== "number" || !Number.isFinite(duration) || duration < 0
+    )
   ) {
     throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "No route found");
   }
+  const distanceMeters = (legDistances as number[]).reduce(
+    (sum, distance) => sum + distance,
+    0
+  );
+  const durationSeconds = (legDurations as number[]).reduce(
+    (sum, duration) => sum + duration,
+    0
+  );
 
-  const steps = (leg.steps ?? [])
+  const steps = routeLegs.flatMap((routeLeg) => routeLeg.steps ?? [])
     .map((step) => {
       const start = normalizeCoordinates(
         step.start_location?.lat,
@@ -923,8 +1039,8 @@ export async function olaDirections(
     provider: "ola-maps",
     operation: "directions",
     data: {
-      distanceMeters: leg.distance,
-      durationSeconds: leg.duration,
+      distanceMeters,
+      durationSeconds,
       mode,
       routeCoordinates,
       geometryQuality,
@@ -986,8 +1102,17 @@ export async function olaDistanceMatrix(
     headers: getOlaMapsHeaders(),
     ctx,
   });
-  const normalizedRows = (Array.isArray(raw?.rows) ? raw.rows : []).map((row, originIndex) => {
-    const elements = (Array.isArray(row?.elements) ? row.elements : []).map((el, destinationIndex) => {
+  if (!Array.isArray(raw?.rows) || raw.rows.length !== origins.length) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps returned an unexpected number of matrix rows");
+  }
+  const normalizedRows = raw.rows.map((row, originIndex) => {
+    if (!Array.isArray(row?.elements) || row.elements.length !== destinations.length) {
+      throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps returned an unexpected number of matrix columns");
+    }
+    const elements = row.elements.map((el, destinationIndex) => {
+      if (!el || typeof el !== "object" || Array.isArray(el)) {
+        throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps returned an invalid matrix cell");
+      }
       const distVal = typeof el?.distance === "number" ? el.distance : el?.distance?.value;
       const durVal = typeof el?.duration === "number" ? el.duration : el?.duration?.value;
       const distanceMeters = typeof distVal === "number" && Number.isFinite(distVal) ? distVal : null;
@@ -1071,23 +1196,29 @@ export async function olaNearestRoads(
     headers: getOlaMapsHeaders(),
     ctx,
   });
+  const rawResults = Array.isArray(raw?.results) ? raw.results : [];
+  const results = rawResults
+    .filter((r) => typeof r.lat === "number" && typeof r.lng === "number")
+    .map((r) => ({
+      lat: r.lat as number,
+      lng: r.lng as number,
+      distanceMeters: typeof r.distance === "number" ? r.distance : null,
+    }));
   return {
     provider: "ola-maps",
     operation: "nearest_roads",
-    data: {
-      results: (raw?.results ?? [])
-        .filter((r) => typeof r.lat === "number" && typeof r.lng === "number")
-        .map((r) => ({
-          lat: r.lat as number,
-          lng: r.lng as number,
-          distanceMeters: typeof r.distance === "number" ? r.distance : null,
-        })),
-    },
+    data: { results },
     source: { name: "Ola Maps Roads API", url: "https://maps.olakrutrim.com/docs" },
     retrievedAt: new Date().toISOString(),
     freshness: "live",
     cacheStatus: "BYPASS",
-    warnings: [],
+    // Dropping malformed entries silently made a partial answer look complete.
+    warnings:
+      results.length < points.length
+        ? [
+            `Ola Maps returned ${results.length} of ${points.length} nearest-road results; missing points are omitted rather than estimated.`,
+          ]
+        : [],
   };
 }
 
@@ -1149,9 +1280,9 @@ export async function olaRouteOptimizer(
     distanceMeters: number | null;
     durationSeconds: number | null;
     summary: string;
-    waypointOrder: number[];
+    waypointOrder: number[] | null;
     legs: Array<{ distanceMeters: number | null; durationSeconds: number | null }>;
-    routeCoordinates: Array<{ lat: number; lng: number }>;
+    routeCoordinates: Array<[number, number]>;
   }>
 > {
   const apiKey = getOlaMapsApiKey();
@@ -1173,7 +1304,7 @@ export async function olaRouteOptimizer(
   const raw = await executeGuardedProviderPostJson<{
     routes?: Array<{
       summary?: string;
-      waypoint_order?: number[];
+      waypoint_order?: unknown;
       overview_polyline?: string | { points?: string };
       legs?: Array<{ distance?: number; duration?: number }>;
     }>;
@@ -1196,41 +1327,14 @@ export async function olaRouteOptimizer(
     legs.length > 0 ? legs.reduce((s, l) => s + (l.distanceMeters ?? 0), 0) : null;
   const durationSeconds =
     legs.length > 0 ? legs.reduce((s, l) => s + (l.durationSeconds ?? 0), 0) : null;
-  const waypointOrder = Array.isArray(route?.waypoint_order)
-    ? route.waypoint_order.filter((idx): idx is number => typeof idx === "number" && Number.isInteger(idx))
-    : locations.map((_, idx) => idx);
-  const encodedPolyline =
-    typeof route?.overview_polyline === "string"
-      ? route.overview_polyline
-      : typeof route?.overview_polyline?.points === "string"
-        ? route.overview_polyline.points
-        : "";
-  const routeCoordinates: Array<{ lat: number; lng: number }> = [];
-  if (encodedPolyline) {
-    let index = 0;
-    let lat = 0;
-    let lng = 0;
-    while (index < encodedPolyline.length) {
-      let b = 0;
-      let shift = 0;
-      let result = 0;
-      do {
-        b = encodedPolyline.charCodeAt(index++) - 63;
-        result |= (b & 0x1f) << shift;
-        shift += 5;
-      } while (b >= 0x20 && index < encodedPolyline.length);
-      lat += result & 1 ? ~(result >> 1) : result >> 1;
-      shift = 0;
-      result = 0;
-      do {
-        b = encodedPolyline.charCodeAt(index++) - 63;
-        result |= (b & 0x1f) << shift;
-        shift += 5;
-      } while (b >= 0x20 && index < encodedPolyline.length);
-      lng += result & 1 ? ~(result >> 1) : result >> 1;
-      routeCoordinates.push({ lat: lat / 1e5, lng: lng / 1e5 });
-    }
-  }
+  const order = route?.waypoint_order;
+  const waypointOrder = Array.isArray(order) &&
+    order.length === locations.length &&
+    new Set(order).size === locations.length &&
+    order.every((index: unknown) =>
+      typeof index === "number" && Number.isInteger(index) && index >= 0 && index < locations.length
+    ) ? order as number[] : null;
+  const routeCoordinates = decodeRoutePolyline(route?.overview_polyline) ?? [];
   return {
     provider: "ola-maps",
     operation: "route_optimizer",
@@ -1246,63 +1350,280 @@ export async function olaRouteOptimizer(
     retrievedAt: new Date().toISOString(),
     freshness: "live",
     cacheStatus: "BYPASS",
-    warnings: [],
+    warnings: waypointOrder ? [] : ["Ola Maps did not provide a valid optimized stop order."],
   };
 }
 
 
+export type OlaFleetLeg = {
+  packageId: string | null;
+  distanceMeters: number | null;
+  durationSeconds: number | null;
+  startAddress: string | null;
+  endAddress: string | null;
+  start: { latitude: number; longitude: number } | null;
+  end: { latitude: number; longitude: number } | null;
+  polyline: string | null;
+};
+
+export type OlaFleetPlan = {
+  strategy: "optimal" | "fair";
+  totalDistanceKm: number | null;
+  vehicles: Array<{
+    id: string;
+    capacityKg: number | null;
+    remainingCapacityKg: number | null;
+    onDuty: boolean | null;
+    distanceMeters: number | null;
+    legs: OlaFleetLeg[];
+    overviewPolyline: string | null;
+  }>;
+  spillPackageIds: string[];
+};
+
 export async function olaFleetPlanner(
   input: {
-    vehicles: Array<{ id: string; startLat: number; startLng: number; capacity?: number }>;
-    jobs: Array<{ id: string; lat: number; lng: number; demand?: number }>;
+    strategy: "optimal" | "fair";
+    routePreference?: "fastest" | "shortest";
+    vehicles: Array<{
+      id: string;
+      capacityInKG: number;
+      startTime?: { hour: number; minutes: number };
+      endTime?: { hour: number; minutes: number };
+      startLocation?: { lat: number; lng: number };
+    }>;
+    packages: Array<{
+      id: string;
+      weightInGrams: number;
+      loadingLocation?: { lat: number; lng: number };
+      unloadingLocation?: { lat: number; lng: number };
+      loadingTimeInMinutes?: number;
+      unloadingTimeInMinutes?: number;
+    }>;
   },
   ctx: RealtimeProviderRequest
-): Promise<NormalizedRealtimeResult<{ routes: Array<Record<string, unknown>>; unassignedJobs: string[] }>> {
-  const apiKey = getOlaMapsApiKey();
-  if (!Array.isArray(input.vehicles) || input.vehicles.length === 0 || !Array.isArray(input.jobs) || input.jobs.length === 0) {
-    throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "At least one vehicle and one job are required", {
-      transient: false,
-    });
+): Promise<NormalizedRealtimeResult<OlaFleetPlan>> {
+  const invalid = (message: string): never => {
+    throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", message, { transient: false });
+  };
+  if (input.strategy !== "optimal" && input.strategy !== "fair") {
+    invalid("Fleet Planner strategy must be optimal or fair");
   }
-  for (const v of input.vehicles) validateLatLng(v.startLat, v.startLng);
-  for (const j of input.jobs) validateLatLng(j.lat, j.lng);
+  if (input.routePreference !== undefined && input.routePreference !== "fastest" && input.routePreference !== "shortest") {
+    invalid("Fleet Planner route preference must be fastest or shortest");
+  }
+  if (!Array.isArray(input.vehicles) || input.vehicles.length < 1 || input.vehicles.length > 20 ||
+      !Array.isArray(input.packages) || input.packages.length < 1 || input.packages.length > 100) {
+    invalid("Fleet Planner requires 1–20 vehicles and 1–100 packages");
+  }
 
+  const validateId = (id: string, seen: Set<string>) => {
+    if (typeof id !== "string" || !/^[a-z0-9]+$/i.test(id) || seen.has(id)) {
+      invalid("Fleet Planner IDs must be unique and alphanumeric within each collection");
+    }
+    seen.add(id);
+  };
+  const validateClock = (value: { hour: number; minutes: number } | undefined, label: string) => {
+    if (!value) return undefined;
+    if (!Number.isSafeInteger(value.hour) || value.hour < 0 || value.hour > 23) invalid(`Invalid ${label} hour`);
+    if (!Number.isSafeInteger(value.minutes) || value.minutes < 0 || value.minutes > 59) invalid(`Invalid ${label} minutes`);
+    return { hour: value.hour, minutes: value.minutes };
+  };
+  const validateLocation = (value: { lat: number; lng: number } | undefined) => {
+    if (!value) return undefined;
+    validateLatLng(value.lat, value.lng);
+    return { lat: value.lat, lng: value.lng };
+  };
+
+  const vehicleIds = new Set<string>();
+  const vehicles = input.vehicles.map((vehicle) => {
+    validateId(vehicle.id, vehicleIds);
+    if (!Number.isSafeInteger(vehicle.capacityInKG) || vehicle.capacityInKG <= 0) invalid("Invalid capacityInKG");
+    return {
+      id: vehicle.id,
+      capacityInKG: vehicle.capacityInKG,
+      ...(vehicle.startTime ? { startTime: validateClock(vehicle.startTime, "startTime") } : {}),
+      ...(vehicle.endTime ? { endTime: validateClock(vehicle.endTime, "endTime") } : {}),
+      ...(vehicle.startLocation ? { startLocation: validateLocation(vehicle.startLocation) } : {}),
+    };
+  });
+  const packageIds = new Set<string>();
+  const packages = input.packages.map((pkg) => {
+    validateId(pkg.id, packageIds);
+    if (!Number.isSafeInteger(pkg.weightInGrams) || pkg.weightInGrams <= 0) invalid("Invalid weightInGrams");
+    if (!pkg.loadingLocation && !pkg.unloadingLocation) invalid("Package requires a loading or unloading location");
+    for (const [value, label] of [[pkg.loadingTimeInMinutes, "loadingTimeInMinutes"], [pkg.unloadingTimeInMinutes, "unloadingTimeInMinutes"]] as const) {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) invalid(`Invalid ${label}`);
+    }
+    return {
+      id: pkg.id,
+      weightInGrams: pkg.weightInGrams,
+      ...(pkg.loadingLocation ? { loadingLocation: validateLocation(pkg.loadingLocation) } : {}),
+      ...(pkg.unloadingLocation ? { unloadingLocation: validateLocation(pkg.unloadingLocation) } : {}),
+      ...(pkg.loadingTimeInMinutes !== undefined ? { loadingTimeInMinutes: pkg.loadingTimeInMinutes } : {}),
+      ...(pkg.unloadingTimeInMinutes !== undefined ? { unloadingTimeInMinutes: pkg.unloadingTimeInMinutes } : {}),
+    };
+  });
+
+  const json = JSON.stringify({ packages, vehicles });
+  if (Buffer.byteLength(json, "utf8") > 100_000) invalid("Fleet Planner input exceeds 100 KB");
+  const boundary = `chai-${crypto.randomUUID()}`;
+  const body = [
+    `--${boundary}`,
+    'Content-Disposition: form-data; name="input"; filename="input.json"',
+    "Content-Type: application/json",
+    "",
+    json,
+    `--${boundary}--`,
+    "",
+  ].join("\r\n");
+  const params = new URLSearchParams({ strategy: input.strategy, api_key: getOlaMapsApiKey() });
+  if (input.routePreference) params.set("route_preference", input.routePreference);
   const raw = await executeGuardedProviderPostJson<{
-    routes?: Array<Record<string, unknown>>;
-    unassigned_jobs?: string[];
+    vehicles?: Array<{
+      vehicle?: {
+        id?: string;
+        original_capacity_in_KG?: number;
+        remaining_capacity_after_assignment_in_KG?: number;
+        on_duty?: boolean;
+        distance_travelled_in_Meters?: number;
+      };
+      route?: {
+        legs?: Array<{
+          distance?: { value?: number };
+          duration?: { value?: number };
+          start_address?: string;
+          end_address?: string;
+          start_location?: { lat?: number; lng?: number };
+          end_location?: { lat?: number; lng?: number };
+          package_id?: string;
+          polyline?: string;
+        }>;
+        overview_polyline?: string;
+      };
+    }>;
+    spill_package_ids?: string[];
+    total_distance_travelled_in_KMs?: number;
   }>({
-    policy: PROVIDER_POLICIES["ola-maps"],
+    policy: { ...PROVIDER_POLICIES["ola-maps"], maxRetries: 0 },
     operation: "fleet_planner",
-    url: `https://${OLA_MAPS_HOST}/routing/v1/fleetPlanner?api_key=${encodeURIComponent(apiKey)}`,
+    url: `https://${OLA_MAPS_HOST}/routing/v1/fleetPlanner?${params}`,
     allowedHostnames: [OLA_MAPS_HOST],
-    headers: getOlaMapsHeaders(),
-    body: { vehicles: input.vehicles, jobs: input.jobs },
+    headers: { ...getOlaMapsHeaders(), "Content-Type": `multipart/form-data; boundary=${boundary}` },
+    body,
+    maxRequestBytes: 101_000,
     ctx,
   });
 
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || !Array.isArray(raw.vehicles)) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps Fleet Planner returned an unexpected response");
+  }
+  const vehiclesNormalized = raw.vehicles
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry))
+    .flatMap((entry) => {
+      const vehicle = entry.vehicle && typeof entry.vehicle === "object" ? entry.vehicle as Record<string, unknown> : null;
+      const id = typeof vehicle?.id === "string" ? sanitizeUntrustedText(vehicle.id).slice(0, 100) : "";
+      if (!vehicle || !id) return [];
+      const route = entry.route && typeof entry.route === "object" ? entry.route as Record<string, unknown> : null;
+      const legs = Array.isArray(route?.legs)
+        ? route.legs.filter((leg): leg is Record<string, unknown> => Boolean(leg) && typeof leg === "object" && !Array.isArray(leg)).map((leg) => {
+            const start = normalizeCoordinates(
+              (leg.start_location as Record<string, unknown> | undefined)?.lat,
+              (leg.start_location as Record<string, unknown> | undefined)?.lng
+            );
+            const end = normalizeCoordinates(
+              (leg.end_location as Record<string, unknown> | undefined)?.lat,
+              (leg.end_location as Record<string, unknown> | undefined)?.lng
+            );
+            return {
+              packageId: typeof leg.package_id === "string" ? sanitizeUntrustedText(leg.package_id).slice(0, 100) : null,
+              distanceMeters: typeof (leg.distance as Record<string, unknown> | undefined)?.value === "number" ? (leg.distance as { value: number }).value : null,
+              durationSeconds: typeof (leg.duration as Record<string, unknown> | undefined)?.value === "number" ? (leg.duration as { value: number }).value : null,
+              startAddress: typeof leg.start_address === "string" ? sanitizeUntrustedText(leg.start_address).slice(0, 300) : null,
+              endAddress: typeof leg.end_address === "string" ? sanitizeUntrustedText(leg.end_address).slice(0, 300) : null,
+              start,
+              end,
+              polyline: typeof leg.polyline === "string" ? leg.polyline.slice(0, 20000) : null,
+            };
+          })
+        : [];
+      return [{
+        id,
+        capacityKg: typeof vehicle.original_capacity_in_KG === "number" ? vehicle.original_capacity_in_KG : null,
+        remainingCapacityKg: typeof vehicle.remaining_capacity_after_assignment_in_KG === "number" ? vehicle.remaining_capacity_after_assignment_in_KG : null,
+        onDuty: typeof vehicle.on_duty === "boolean" ? vehicle.on_duty : null,
+        distanceMeters: typeof vehicle.distance_travelled_in_Meters === "number" ? vehicle.distance_travelled_in_Meters : null,
+        legs,
+        overviewPolyline: typeof route?.overview_polyline === "string" ? route.overview_polyline.slice(0, 40000) : null,
+      }];
+    });
+
+  if (vehiclesNormalized.length === 0) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps Fleet Planner returned no usable vehicles");
+  }
   return {
     provider: "ola-maps",
     operation: "fleet_planner",
     data: {
-      routes: Array.isArray(raw?.routes) ? raw.routes : [],
-      unassignedJobs: Array.isArray(raw?.unassigned_jobs) ? raw.unassigned_jobs : [],
+      strategy: input.strategy,
+      totalDistanceKm: typeof raw.total_distance_travelled_in_KMs === "number" ? raw.total_distance_travelled_in_KMs : null,
+      vehicles: vehiclesNormalized,
+      spillPackageIds: Array.isArray(raw.spill_package_ids)
+        ? raw.spill_package_ids.filter((id): id is string => typeof id === "string").map((id) => sanitizeUntrustedText(id).slice(0, 100))
+        : [],
     },
-    source: { name: "Ola Maps Fleet Planner", url: "https://maps.olakrutrim.com/docs" },
+    source: { name: "Ola Maps Fleet Planner", url: "https://maps.olakrutrim.com/docs/routing-apis/fleet-planner-api" },
     retrievedAt: new Date().toISOString(),
     freshness: "live",
     cacheStatus: "BYPASS",
-    warnings: [],
+    warnings: vehiclesNormalized.some((v) => v.legs.length === 0) ? ["Ola Maps returned a vehicle without an assigned route."] : [],
+  };
+}
+type OlaGeofence = {
+  geofenceId: string;
+  name: string;
+  type: "circle" | "polygon";
+  coordinates: Array<[number, number]>;
+  radiusMeters: number | null;
+  status: string | null;
+};
+
+function normalizeGeofence(record: Record<string, unknown>): OlaGeofence | null {
+  const id = typeof record.geofenceId === "string" ? record.geofenceId.trim() : typeof record.id === "string" ? record.id.trim() : "";
+  if (!/^[A-Za-z0-9_-]{1,160}$/.test(id)) return null;
+  const coordinates = Array.isArray(record.coordinates)
+    ? record.coordinates.flatMap((pair) => {
+        if (!Array.isArray(pair) || pair.length !== 2) return [];
+        const latitude = pair[0];
+        const longitude = pair[1];
+        if (typeof latitude !== "number" || typeof longitude !== "number") return [];
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return [];
+        if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return [];
+        return [[latitude, longitude] as [number, number]];
+      })
+    : [];
+  return {
+    geofenceId: id,
+    name: typeof record.name === "string" ? sanitizeUntrustedText(record.name).slice(0, 200) : "Geofence",
+    type: record.type === "polygon" ? "polygon" : "circle",
+    coordinates,
+    radiusMeters: typeof record.radius === "number" && Number.isFinite(record.radius) ? record.radius : null,
+    status: typeof record.status === "string" ? sanitizeUntrustedText(record.status).slice(0, 40) : null,
   };
 }
 
 export async function olaManageGeofence(
   input: {
-    action: "create" | "update" | "get" | "delete" | "list";
+    action: "create" | "update" | "get" | "delete" | "list" | "status";
     geofenceId?: string;
     name?: string;
     latitude?: number;
     longitude?: number;
     radiusMeters?: number;
+    entityLatitude?: number;
+    entityLongitude?: number;
+    page?: number;
+    size?: number;
   },
   ctx: RealtimeProviderRequest
 ): Promise<NormalizedRealtimeResult<Record<string, unknown>>> {
@@ -1310,18 +1631,44 @@ export async function olaManageGeofence(
   const baseUrl = `https://${OLA_MAPS_HOST}/places/v1/geofence`;
 
   if (input.action === "list") {
+    const projectId = getOlaMapsProjectId();
+    const page = input.page ?? 1;
+    const size = input.size ?? 20;
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(size) || size < 1 || size > 100) {
+      throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "Geofence list requires a positive page and a size between 1 and 100", { transient: false });
+    }
+    const params = new URLSearchParams({
+      page: String(page),
+      size: String(size),
+      projectId,
+      api_key: apiKey,
+    });
     const raw = await executeGuardedProviderGetJson<Record<string, unknown>>({
       policy: PROVIDER_POLICIES["ola-maps"],
       operation: "geofence_list",
-      url: `${baseUrl}?api_key=${encodeURIComponent(apiKey)}`,
+      url: `https://${OLA_MAPS_HOST}/places/v1/geofences?${params}`,
       allowedHostnames: [OLA_MAPS_HOST],
       headers: getOlaMapsHeaders(),
       ctx,
     });
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Invalid geofence list response");
+    }
+    const items = Array.isArray(raw.geofences) ? raw.geofences : [];
+    const geofences = items.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const geofence = normalizeGeofence(item as Record<string, unknown>);
+      return geofence ? [geofence] : [];
+    });
     return {
       provider: "ola-maps",
       operation: "geofence_list",
-      data: raw ?? {},
+      data: {
+        page: typeof raw.page === "number" ? raw.page : page,
+        size: typeof raw.size === "number" ? raw.size : size,
+        total: typeof raw.total === "number" ? raw.total : geofences.length,
+        geofences,
+      },
       source: { name: "Ola Maps Geofencing", url: "https://maps.olakrutrim.com/docs" },
       retrievedAt: new Date().toISOString(),
       freshness: "live",
@@ -1332,21 +1679,89 @@ export async function olaManageGeofence(
 
   if (input.action === "get" || input.action === "delete") {
     const id = typeof input.geofenceId === "string" ? input.geofenceId.trim() : "";
-    if (!id) {
-      throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "geofenceId is required", { transient: false });
+    if (!/^[A-Za-z0-9_-]{1,160}$/.test(id)) {
+      throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "Invalid geofenceId", { transient: false });
     }
-    const raw = await executeGuardedProviderGetJson<Record<string, unknown>>({
-      policy: PROVIDER_POLICIES["ola-maps"],
+    const deleting = input.action === "delete";
+    const raw = await executeGuardedProviderBodylessJson<unknown>(deleting ? "DELETE" : "GET", {
+      policy: deleting ? { ...PROVIDER_POLICIES["ola-maps"], maxRetries: 0 } : PROVIDER_POLICIES["ola-maps"],
       operation: `geofence_${input.action}`,
       url: `${baseUrl}/${encodeURIComponent(id)}?api_key=${encodeURIComponent(apiKey)}`,
       allowedHostnames: [OLA_MAPS_HOST],
       headers: getOlaMapsHeaders(),
       ctx,
     });
+    if (deleting) {
+      const status = raw && typeof raw === "object" && !Array.isArray(raw) && typeof (raw as Record<string, unknown>).status === "string"
+        ? String((raw as Record<string, unknown>).status).toLowerCase()
+        : "";
+      const noContent = raw === PINNED_HTTP_NO_CONTENT;
+      if (!noContent && !["deleted", "success", "ok"].includes(status)) {
+        throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps did not confirm geofence deletion");
+      }
+      return {
+        provider: "ola-maps",
+        operation: "geofence_delete",
+        data: { geofenceId: id, deleted: true },
+        source: { name: "Ola Maps Geofencing", url: "https://maps.olakrutrim.com/docs" },
+        retrievedAt: new Date().toISOString(),
+        freshness: "live",
+        cacheStatus: "BYPASS",
+        warnings: [],
+      };
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Invalid geofence response");
+    }
+    const geofence = normalizeGeofence(raw as Record<string, unknown>);
+    if (!geofence) {
+      throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Invalid geofence response");
+    }
     return {
       provider: "ola-maps",
-      operation: `geofence_${input.action}`,
-      data: raw ?? { geofenceId: id, action: input.action },
+      operation: "geofence_get",
+      data: { geofence },
+      source: { name: "Ola Maps Geofencing", url: "https://maps.olakrutrim.com/docs" },
+      retrievedAt: new Date().toISOString(),
+      freshness: "live",
+      cacheStatus: "BYPASS",
+      warnings: [],
+    };
+  }
+
+  if (input.action === "status") {
+    const id = typeof input.geofenceId === "string" ? input.geofenceId.trim() : "";
+    if (!/^[A-Za-z0-9_-]{1,160}$/.test(id)) {
+      throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "Invalid geofenceId", { transient: false });
+    }
+    if (input.entityLatitude === undefined || input.entityLongitude === undefined) {
+      throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "entityLatitude and entityLongitude are required", { transient: false });
+    }
+    validateLatLng(input.entityLatitude, input.entityLongitude);
+    const params = new URLSearchParams({
+      geofenceId: id,
+      coordinates: `${input.entityLatitude},${input.entityLongitude}`,
+      api_key: apiKey,
+    });
+    const raw = await executeGuardedProviderGetJson<{ geofenceId?: string; isInside?: boolean; message?: string }>({
+      policy: PROVIDER_POLICIES["ola-maps"],
+      operation: "geofence_status",
+      url: `https://${OLA_MAPS_HOST}/places/v1/geofence/status?${params}`,
+      allowedHostnames: [OLA_MAPS_HOST],
+      headers: getOlaMapsHeaders(),
+      ctx,
+    });
+    if (!raw || typeof raw !== "object" || typeof raw.isInside !== "boolean") {
+      throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Invalid geofence status response");
+    }
+    return {
+      provider: "ola-maps",
+      operation: "geofence_status",
+      data: {
+        geofenceId: id,
+        isInside: raw.isInside,
+        message: typeof raw.message === "string" ? sanitizeUntrustedText(raw.message).slice(0, 300) : null,
+      },
       source: { name: "Ola Maps Geofencing", url: "https://maps.olakrutrim.com/docs" },
       retrievedAt: new Date().toISOString(),
       freshness: "live",
@@ -1359,27 +1774,77 @@ export async function olaManageGeofence(
     throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "latitude and longitude are required", { transient: false });
   }
   validateLatLng(input.latitude, input.longitude);
+  const projectId = getOlaMapsProjectId();
 
-  const raw = await executeGuardedProviderPostJson<Record<string, unknown>>({
-    policy: PROVIDER_POLICIES["ola-maps"],
+  const updating = input.action === "update";
+  const id = input.geofenceId?.trim() ?? "";
+  if (updating && !/^[A-Za-z0-9_-]{1,160}$/.test(id)) {
+    throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "Invalid geofenceId", { transient: false });
+  }
+  // The tool schema bounds these, but the adapter is also called directly, so it
+  // validates independently against the documented 50–50000 m circle range.
+  const radiusMeters = input.radiusMeters ?? 500;
+  if (!Number.isSafeInteger(radiusMeters) || radiusMeters < 50 || radiusMeters > 50000) {
+    throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "Geofence radius must be an integer between 50 and 50000 metres", {
+      transient: false,
+    });
+  }
+  const geofenceName = sanitizeUntrustedText(String(input.name ?? "Geofence").trim()).slice(0, 200) || "Geofence";
+  // The documented GeofenceCreateRequest requires type, radius, coordinates as
+  // [lat, lng] pairs, status and projectId. The previous body sent a single
+  // {lat,lng} object and omitted type/status/projectId, so it could not satisfy
+  // the documented contract.
+  const raw = await executeGuardedProviderWriteJson<Record<string, unknown>>(updating ? "PUT" : "POST", {
+    policy: { ...PROVIDER_POLICIES["ola-maps"], maxRetries: 0 },
     operation: `geofence_${input.action}`,
-    url: input.geofenceId
-      ? `${baseUrl}/${encodeURIComponent(input.geofenceId)}?api_key=${encodeURIComponent(apiKey)}`
+    url: updating
+      ? `${baseUrl}/${encodeURIComponent(id)}?api_key=${encodeURIComponent(apiKey)}`
       : `${baseUrl}?api_key=${encodeURIComponent(apiKey)}`,
     allowedHostnames: [OLA_MAPS_HOST],
     headers: getOlaMapsHeaders(),
     body: {
-      name: input.name ?? "Geofence",
-      coordinates: { lat: input.latitude, lng: input.longitude },
-      radius: input.radiusMeters ?? 500,
+      name: geofenceName,
+      type: "circle",
+      radius: radiusMeters,
+      coordinates: [[input.latitude, input.longitude]],
+      status: "active",
+      projectId,
     },
     ctx,
   });
 
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Invalid geofence write response");
+  }
+  const rawRecord = raw as Record<string, unknown>;
+  const providerId =
+    typeof rawRecord.geofenceId === "string"
+      ? rawRecord.geofenceId
+      : typeof rawRecord.id === "string"
+        ? rawRecord.id
+        : typeof rawRecord.geofence_id === "string"
+          ? rawRecord.geofence_id
+          : null;
+  const resolvedId = providerId ?? (updating ? id : null);
+  if (!resolvedId) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps did not return a geofence id");
+  }
+  const data = {
+    geofenceId: resolvedId,
+    name: geofenceName,
+    type: "circle",
+    latitude: input.latitude,
+    longitude: input.longitude,
+    radiusMeters,
+    providerStatus:
+      typeof rawRecord.status === "string"
+        ? sanitizeUntrustedText(rawRecord.status).slice(0, 40)
+        : null,
+  };
   return {
     provider: "ola-maps",
     operation: `geofence_${input.action}`,
-    data: raw ?? {},
+    data,
     source: { name: "Ola Maps Geofencing", url: "https://maps.olakrutrim.com/docs" },
     retrievedAt: new Date().toISOString(),
     freshness: "live",
@@ -1388,46 +1853,141 @@ export async function olaManageGeofence(
   };
 }
 
-export async function olaStreetView(
-  input: { latitude: number; longitude: number; radiusMeters?: number },
-  ctx: RealtimeProviderRequest
-): Promise<NormalizedRealtimeResult<{ available: boolean; imageId: string | null; metadata: Record<string, unknown> | null; imageUrl: string | null }>> {
-  const apiKey = getOlaMapsApiKey();
-  validateLatLng(input.latitude, input.longitude);
+type SliEnvelope = { success?: boolean; status?: string; message?: string; payload?: unknown; url?: string };
 
-  const params = new URLSearchParams({
-    location: `${input.latitude},${input.longitude}`,
-    radius: String(input.radiusMeters ?? 50),
-    api_key: apiKey,
-  });
-  const raw = await executeGuardedProviderGetJson<{
-    imageId?: string;
-    status?: string;
-    metadata?: Record<string, unknown>;
-  }>({
+function extractSliPayload(raw: unknown): Record<string, unknown> | null {
+  const entries = Array.isArray(raw) ? raw : [raw];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const payload = record.payload;
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      return payload as Record<string, unknown>;
+    }
+  }
+  return null;
+}
+
+// The live imageId endpoint returns the identifier directly as a string
+// (`payload: "e0ff..."`), while the published schema leaves payload untyped.
+// Accept both the string form and the earlier object keyed by imageId.
+function extractSliImageId(raw: unknown): string | null {
+  const entries = Array.isArray(raw) ? raw : [raw];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const payload = (entry as Record<string, unknown>).payload;
+    if (typeof payload === "string" && payload.trim()) {
+      return sanitizeUntrustedText(payload.trim()).slice(0, 200);
+    }
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      const id = readSliString(payload as Record<string, unknown>, ["imageId", "image_id", "id"]);
+      if (id) return id;
+    }
+  }
+  return null;
+}
+
+function readSliString(payload: Record<string, unknown>, keys: string[]): string | null {
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === "string" && value.trim()) return sanitizeUntrustedText(value.trim()).slice(0, 2000);
+  }
+  return null;
+}
+
+async function fetchStreetViewMetadata(
+  imageId: string,
+  ctx: RealtimeProviderRequest
+): Promise<Record<string, unknown>> {
+  const apiKey = getOlaMapsApiKey();
+  const metadataParams = new URLSearchParams({ imageId, api_key: apiKey });
+  const metadataRaw = await executeGuardedProviderGetJson<SliEnvelope[]>({
     policy: PROVIDER_POLICIES["ola-maps"],
-    operation: "street_view",
-    url: `https://${OLA_MAPS_HOST}/places/v1/streetview/metadata?${params.toString()}`,
+    operation: "street_view_metadata",
+    url: `https://${OLA_MAPS_HOST}/sli/v1/streetview/metadata?${metadataParams.toString()}`,
     allowedHostnames: [OLA_MAPS_HOST],
     headers: getOlaMapsHeaders(),
     ctx,
   });
+  const metadata = extractSliPayload(metadataRaw);
+  if (!metadata) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps Street View returned no metadata");
+  }
+  return metadata;
+}
 
-  const imageId = typeof raw?.imageId === "string" && raw.imageId.trim() ? raw.imageId.trim() : null;
-  const imageUrl = imageId
-    ? `https://${OLA_MAPS_HOST}/places/v1/streetview/image?imageId=${encodeURIComponent(imageId)}&api_key=${encodeURIComponent(apiKey)}`
-    : null;
+export async function olaStreetViewImage(
+  imageId: string,
+  ctx: RealtimeProviderRequest
+): Promise<NormalizedRealtimeResult<{ imageId: string; imageUrl: string }>> {
+  const id = imageId.trim();
+  if (!/^[A-Za-z0-9_-]{1,300}$/.test(id)) {
+    throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "Invalid Street View imageId", { transient: false });
+  }
+  const metadata = await fetchStreetViewMetadata(id, ctx);
+  const imageUrl = readSliString(metadata, ["imageUrl", "image_url", "url"]);
+  if (!imageUrl || !/^https:\/\//i.test(imageUrl)) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps Street View returned no usable image URL");
+  }
+  return {
+    provider: "ola-maps",
+    operation: "street_view_image",
+    data: { imageId: id, imageUrl },
+    source: { name: "Ola Maps Street View", url: "https://maps.olakrutrim.com/docs/street-view" },
+    retrievedAt: new Date().toISOString(),
+    freshness: "live",
+    cacheStatus: "BYPASS",
+    warnings: [],
+  };
+}
+export async function olaStreetView(input: {
+  latitude: number;
+  longitude: number;
+  radiusMeters?: number;
+}, ctx: RealtimeProviderRequest): Promise<NormalizedRealtimeResult<{
+  imageId: string;
+  imageUrl: string;
+  latitude: number | null;
+  longitude: number | null;
+  bearing: number | null;
+}>> {
+  validateLatLng(input.latitude, input.longitude);
+  if (input.radiusMeters !== undefined && (!Number.isFinite(input.radiusMeters) || input.radiusMeters <= 0 || input.radiusMeters > 5000)) {
+    throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "Street View radius must be between 1 and 5000 metres", { transient: false });
+  }
+  const apiKey = getOlaMapsApiKey();
+  const imageParams = new URLSearchParams({
+    lat: String(input.latitude),
+    lon: String(input.longitude),
+    api_key: apiKey,
+  });
+  if (input.radiusMeters !== undefined) imageParams.set("radius", String(input.radiusMeters));
+  const imageRaw = await executeGuardedProviderGetJson<SliEnvelope[]>({
+    policy: PROVIDER_POLICIES["ola-maps"],
+    operation: "street_view_image_id",
+    url: `https://${OLA_MAPS_HOST}/sli/v1/streetview/imageId?${imageParams.toString()}`,
+    allowedHostnames: [OLA_MAPS_HOST],
+    headers: getOlaMapsHeaders(),
+    ctx,
+  });
+  const imageId = extractSliImageId(imageRaw);
+  if (!imageId) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps Street View returned no image id");
+  }
 
+  const metadata = await fetchStreetViewMetadata(imageId, ctx);
+  const imageUrl = readSliString(metadata, ["imageUrl", "image_url", "url"]);
+  if (!imageUrl || !/^https:\/\//i.test(imageUrl)) {
+    throw new RealtimeProviderError("INVALID_RESPONSE", "ola-maps", "Ola Maps Street View returned no usable image URL");
+  }
+  const latitude = typeof metadata?.latitude === "number" ? metadata.latitude : typeof metadata?.lat === "number" ? metadata.lat : null;
+  const longitude = typeof metadata?.longitude === "number" ? metadata.longitude : typeof metadata?.lon === "number" ? metadata.lon : typeof metadata?.lng === "number" ? metadata.lng : null;
+  const bearing = typeof metadata?.bearing === "number" ? metadata.bearing : null;
   return {
     provider: "ola-maps",
     operation: "street_view",
-    data: {
-      available: Boolean(imageId),
-      imageId,
-      metadata: raw?.metadata ?? null,
-      imageUrl,
-    },
-    source: { name: "Ola Maps Street View", url: "https://maps.olakrutrim.com/docs" },
+    data: { imageId, imageUrl, latitude, longitude, bearing },
+    source: { name: "Ola Maps Street View", url: "https://maps.olakrutrim.com/docs/street-view" },
     retrievedAt: new Date().toISOString(),
     freshness: "live",
     cacheStatus: "BYPASS",
@@ -1435,20 +1995,35 @@ export async function olaStreetView(
   };
 }
 
+export type OlaSpeedLimitPoint = { latitude: number; longitude: number };
+export type OlaSpeedLimitEntry = { originalIndex: number; speedLimitKmh: number };
+
 export async function olaSpeedLimits(
-  points: Array<{ latitude: number; longitude: number }>,
-  ctx: RealtimeProviderRequest
-): Promise<NormalizedRealtimeResult<{ speedLimits: Array<Record<string, unknown>> }>> {
+  points: OlaSpeedLimitPoint[],
+  ctx: RealtimeProviderRequest,
+  snapStrategy: "snaptoroad" | "nearestroad" = "snaptoroad"
+): Promise<NormalizedRealtimeResult<{
+  status: "SUCCESS" | "PARTIAL" | null;
+  snappedPoints: Array<{ latitude: number; longitude: number; originalIndex: number }>;
+  speedLimits: OlaSpeedLimitEntry[];
+}>> {
   const apiKey = getOlaMapsApiKey();
   if (!Array.isArray(points) || points.length === 0 || points.length > 50) {
     throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "1 to 50 points are required for speedLimits", {
       transient: false,
     });
   }
+  if (snapStrategy !== "snaptoroad" && snapStrategy !== "nearestroad") {
+    throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "snapStrategy must be snaptoroad or nearestroad", { transient: false });
+  }
   for (const p of points) validateLatLng(p.latitude, p.longitude);
   const path = points.map((p) => `${p.latitude},${p.longitude}`).join("|");
-  const params = new URLSearchParams({ points: path, api_key: apiKey });
-  const raw = await executeGuardedProviderGetJson<{ speedLimits?: Array<Record<string, unknown>> }>({
+  const params = new URLSearchParams({ points: path, snapStrategy, api_key: apiKey });
+  const raw = await executeGuardedProviderGetJson<{
+    status?: string;
+    snappedPoints?: Array<{ location?: { latitude?: number; longitude?: number }; originalIndex?: number }>;
+    speedLimits?: Array<{ originalIndex?: number; speedLimit?: number }>;
+  }>({
     policy: PROVIDER_POLICIES["ola-maps"],
     operation: "speed_limits",
     url: `https://${OLA_MAPS_HOST}/routing/v1/speedLimits?${params.toString()}`,
@@ -1457,30 +2032,61 @@ export async function olaSpeedLimits(
     ctx,
   });
 
+  const snappedPoints = (Array.isArray(raw?.snappedPoints) ? raw.snappedPoints : []).flatMap((point) => {
+    const coordinates = normalizeCoordinates(point.location?.latitude, point.location?.longitude);
+    const originalIndex = point.originalIndex;
+    if (!coordinates || typeof originalIndex !== "number" || !Number.isSafeInteger(originalIndex)) return [];
+    if (originalIndex < 0 || originalIndex >= points.length) return [];
+    return [{ latitude: coordinates.latitude, longitude: coordinates.longitude, originalIndex }];
+  });
+  const seenLimits = new Set<number>();
+  const speedLimits = (Array.isArray(raw?.speedLimits) ? raw.speedLimits : []).flatMap((entry) => {
+    if (typeof entry.originalIndex !== "number" || !Number.isSafeInteger(entry.originalIndex)) return [];
+    if (entry.originalIndex < 0 || entry.originalIndex >= points.length) return [];
+    if (typeof entry.speedLimit !== "number" || !Number.isFinite(entry.speedLimit)) return [];
+    if (entry.speedLimit <= 0 || entry.speedLimit > 300) return [];
+    if (seenLimits.has(entry.originalIndex)) return [];
+    seenLimits.add(entry.originalIndex);
+    return [{ originalIndex: entry.originalIndex, speedLimitKmh: entry.speedLimit }];
+  });
+  const status = raw?.status === "SUCCESS" || raw?.status === "PARTIAL" ? raw.status : null;
+  const limitedIndexes = new Set(speedLimits.map((entry) => entry.originalIndex));
+  const missing = snappedPoints.filter((point) => !limitedIndexes.has(point.originalIndex)).length;
+  const warnings: string[] = [];
+  if (status === "PARTIAL") warnings.push("Ola Maps returned partial speed-limit data; unsnapped points are omitted.");
+  if (snappedPoints.length === 0) {
+    warnings.push("Ola Maps could not snap any requested point to a road; no speed limits are available for these coordinates.");
+  } else if (speedLimits.length === 0) {
+    warnings.push(`Ola Maps snapped ${snappedPoints.length} point(s) but returned no speed-limit values; limits are missing rather than zero.`);
+  } else if (missing > 0) {
+    warnings.push(`Ola Maps returned speed limits for ${snappedPoints.length - missing} of ${snappedPoints.length} snapped points; missing limits are omitted rather than estimated.`);
+  }
+
   return {
     provider: "ola-maps",
     operation: "speed_limits",
-    data: { speedLimits: Array.isArray(raw?.speedLimits) ? raw.speedLimits : [] },
-    source: { name: "Ola Maps Speed Limits", url: "https://maps.olakrutrim.com/docs" },
+    data: { status, snappedPoints, speedLimits },
+    source: { name: "Ola Maps Speed Limits", url: "https://maps.olakrutrim.com/docs/roads-apis/speed-limits-api" },
     retrievedAt: new Date().toISOString(),
     freshness: "live",
     cacheStatus: "BYPASS",
-    warnings: [],
+    warnings,
   };
 }
 
-export async function olaAdvancedPlacesSearch(
-  input: { query: string; latitude?: number; longitude?: number; radiusMeters?: number; maxResults?: number },
-  ctx: RealtimeProviderRequest
-): Promise<NormalizedRealtimeResult<{ query: string; places: OlaPlaceItem[] }>> {
-  return olaPlacesTextSearch(input, ctx);
+export async function olaAdvancedPlacesSearch(): Promise<never> {
+  throw new RealtimeProviderError(
+    "PROVIDER_UNAVAILABLE", "ola-maps",
+    "Ola Maps Advanced Nearby Search is unavailable until its query and response schemas are verified.",
+    { transient: false }
+  );
 }
 
 export async function olaAdvancedPlaceDetails(
   placeId: string,
   ctx: RealtimeProviderRequest
-): Promise<NormalizedRealtimeResult<Record<string, unknown>>> {
-  return olaPlaceDetails(placeId, ctx);
+): Promise<NormalizedRealtimeResult<OlaPlaceItem>> {
+  return fetchOlaPlaceDetails(placeId, ctx, true);
 }
 
 export async function olaAddressValidation(
@@ -1523,15 +2129,14 @@ export async function olaAddressValidation(
 }
 
 export async function olaPlacePhotos(
-  photoReference: string,
-  ctx: RealtimeProviderRequest
+  photoReference: string
 ): Promise<NormalizedRealtimeResult<{ photoReference: string; photoUrl: string }>> {
-  const apiKey = getOlaMapsApiKey();
   const ref = typeof photoReference === "string" ? photoReference.trim() : "";
   if (!ref) {
     throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", "photoReference is required", { transient: false });
   }
-  const photoUrl = `https://${OLA_MAPS_HOST}/places/v1/photo?photo_reference=${encodeURIComponent(ref)}&api_key=${encodeURIComponent(apiKey)}`;
+  // H1: app-proxied URL; the server API key never reaches the client/model.
+  const photoUrl = `/api/maps/photo?photo_reference=${encodeURIComponent(ref)}`;
   return {
     provider: "ola-maps",
     operation: "place_photos",

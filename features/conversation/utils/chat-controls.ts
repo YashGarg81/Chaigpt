@@ -1,8 +1,9 @@
 export const SUPPORTED_CHAT_MODELS = [
+  { id: "openai/gpt-oss-120b", label: "GPT-OSS 120B (Groq)" },
   { id: "openrouter/free", label: "OpenRouter Free (Auto)" },
-  { id: "google/gemini-2.5-flash", label: "Gemini 2.5 Flash" },
   { id: "openai/gpt-4o-mini", label: "GPT-4o Mini" },
-  { id: "anthropic/claude-3.5-sonnet", label: "Claude 3.5 Sonnet" },
+  // NOTE: claude-3.5-sonnet was retired by the provider; use a current id.
+  { id: "anthropic/claude-sonnet-4.5", label: "Claude Sonnet 4.5" },
 ] as const;
 
 export const MAX_SYSTEM_PROMPT_CHARS = 4_000;

@@ -29,6 +29,11 @@ export interface TokenBudget {
 }
 
 const MODEL_CONTEXT_REGISTRY: Record<string, Omit<ModelContextConfig, "modelId">> = {
+  "openai/gpt-oss-120b": {
+    totalContextTokens: 131_072,
+    reservedOutputTokens: 8_192,
+    safetyMarginTokens: 2_048,
+  },
   "openrouter/free": {
     totalContextTokens: 32_768,
     reservedOutputTokens: 4_096,
@@ -44,6 +49,16 @@ const MODEL_CONTEXT_REGISTRY: Record<string, Omit<ModelContextConfig, "modelId">
     reservedOutputTokens: 4_096,
     safetyMarginTokens: 2_048,
   },
+  "gpt-4o-mini": {
+    totalContextTokens: 128_000,
+    reservedOutputTokens: 4_096,
+    safetyMarginTokens: 2_048,
+  },
+  "claude-sonnet-4.5": {
+    totalContextTokens: 200_000,
+    reservedOutputTokens: 8_192,
+    safetyMarginTokens: 4_096,
+  },
 };
 
 const DEFAULT_MODEL_CONFIG: Omit<ModelContextConfig, "modelId"> = {
@@ -55,7 +70,14 @@ const DEFAULT_MODEL_CONFIG: Omit<ModelContextConfig, "modelId"> = {
 /** Returns the context configuration for a given model ID. */
 export function getModelContextConfig(modelId?: string | null): ModelContextConfig {
   const normalized = (modelId ?? "openrouter/free").trim();
-  const matched = MODEL_CONTEXT_REGISTRY[normalized] ?? DEFAULT_MODEL_CONFIG;
+  // 3.2: application model ids are provider-qualified (e.g.
+  // `google/gemini-2.5-flash`, `openai/gpt-4o-mini`); match the registry by
+  // full id first, then by the model name after stripping a provider prefix.
+  const stripped = normalized.includes("/") ? normalized.slice(normalized.lastIndexOf("/") + 1) : normalized;
+  const matched =
+    MODEL_CONTEXT_REGISTRY[normalized] ??
+    MODEL_CONTEXT_REGISTRY[stripped] ??
+    DEFAULT_MODEL_CONFIG;
   return {
     modelId: normalized || "openrouter/free",
     ...matched,
@@ -112,12 +134,26 @@ export function estimateMultimodalPartTokens(mediaType: string): number {
   return 512;
 }
 
+/** Estimates serialized provider parts without charging base64 as prose. */
+export function estimateSerializedPromptTokens(value: unknown): number {
+  if (typeof value === "string") return estimateTextTokens(value);
+  if (Array.isArray(value)) return value.reduce<number>((total, part) => total + estimateSerializedPromptTokens(part) + 4, 0);
+  if (!value || typeof value !== "object") return 2;
+  const part = value as Record<string, unknown>;
+  if (part.type === "file" || part.type === "image") {
+    return estimateMultimodalPartTokens(typeof part.mediaType === "string" ? part.mediaType : "image/unknown");
+  }
+  return Object.entries(part).reduce((total, [key, content]) =>
+    total + estimateTextTokens(key) + estimateSerializedPromptTokens(content) + 4, 0);
+}
+
 /**
  * Computes the TokenBudget for a request, guaranteeing that
  * `system + developer + summary + retrieval + recent + currentUser + attachments <= maxInputTokens`.
  */
 export function calculateTokenBudget(params: {
   modelId?: string | null;
+  config?: ModelContextConfig;
   systemText: string;
   developerText?: string;
   currentUserText: string;
@@ -125,7 +161,7 @@ export function calculateTokenBudget(params: {
   hasSummary?: boolean;
   hasRetrieval?: boolean;
 }): TokenBudget {
-  const config = getModelContextConfig(params.modelId);
+  const config = params.config ?? getModelContextConfig(params.modelId);
   const maxInputTokens = Math.max(
     1_024,
     config.totalContextTokens - config.reservedOutputTokens - config.safetyMarginTokens

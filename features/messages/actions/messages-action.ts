@@ -23,7 +23,8 @@ export type MessageItem = {
  */
 async function assertOwnsConversation(conversationId: string, userId: string) {
     const conversation = await prisma.conversation.findFirst({
-        where: { id: conversationId, userId },
+        // soft-deleted conversations are not accessible
+        where: { id: conversationId, userId, deletedAt: null },
     });
 
     if (!conversation) {
@@ -38,10 +39,15 @@ export async function listMessages(
     conversationId: string
   ): Promise<MessageItem[]> {
     const user = await requireUser();
-    await assertOwnsConversation(conversationId, user.id);
+    const conversation = await assertOwnsConversation(conversationId, user.id);
   
     return prisma.message.findMany({
-      where: { conversationId },
+      // M2/L5: scope to active branch + non-superseded messages
+      where: {
+        conversationId,
+        supersededAt: null,
+        ...(conversation.activeBranchId ? { branchId: conversation.activeBranchId } : {}),
+      },
       orderBy: { createdAt: "asc" },
       select: {
         id: true,
@@ -68,13 +74,19 @@ export async function listMessages(
     if (!trimmed) {
       throw new Error("Message cannot be empty");
     }
+    if (trimmed.length > 16_000) {
+      throw new Error("Message exceeds 16000 character limit");
+    }
   
     const message = await prisma.message.create({
       data: {
         conversationId,
+        // L5: set branch + parts so the message is visible on the active branch
+        branchId: conversation.activeBranchId ?? null,
         role: "USER",
         status: "COMPLETE",
         content: trimmed,
+        parts: [{ type: "text", text: trimmed }],
       },
     });
   
@@ -107,19 +119,32 @@ export async function listMessages(
     if (!trimmed) {
       throw new Error("Message cannot be empty");
     }
+    if (trimmed.length > 16_000) {
+      throw new Error("Message exceeds 16000 character limit");
+    }
   
     const existing = await prisma.message.findUnique({
       where: { id: messageId },
       include: { conversation: true },
     });
   
-    if (!existing || existing.conversation.userId !== user.id) {
+    if (
+      !existing ||
+      existing.conversation.userId !== user.id ||
+      existing.conversation.deletedAt !== null
+    ) {
       throw new Error("Message not found");
+    }
+    // Only user messages carry editable text; rewriting an assistant turn in
+    // place would desync it from the model transcript.
+    if (existing.role !== "USER") {
+      throw new Error("Only user messages can be edited");
     }
   
     const message = await prisma.message.update({
       where: { id: messageId },
-      data: { content: trimmed },
+      // M2: update BOTH content and parts (loadChatMessages prefers parts)
+      data: { content: trimmed, parts: [{ type: "text", text: trimmed }] },
     });
   
     revalidatePath(`/c/${existing.conversationId}`);
@@ -135,7 +160,11 @@ export async function listMessages(
       include: { conversation: true },
     });
   
-    if (!existing || existing.conversation.userId !== user.id) {
+    if (
+      !existing ||
+      existing.conversation.userId !== user.id ||
+      existing.conversation.deletedAt !== null
+    ) {
       throw new Error("Message not found");
     }
   

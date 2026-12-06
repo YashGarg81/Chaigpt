@@ -1,0 +1,17 @@
+ALTER TABLE "AutomationSchedule" ADD COLUMN "agent" TEXT NOT NULL DEFAULT 'scheduled-agent';
+ALTER TABLE "AutomationSchedule" ADD COLUMN "model" TEXT;
+ALTER TABLE "AutomationSchedule" ADD COLUMN "outputMode" TEXT NOT NULL DEFAULT 'new_chat';
+ALTER TABLE "AutomationSchedule" ADD COLUMN "targetConversationId" TEXT;
+ALTER TABLE "AutomationSchedule" ADD COLUMN "nextRunAt" TIMESTAMP(3);
+ALTER TABLE "AutomationSchedule" ADD COLUMN "lastRunAt" TIMESTAMP(3);
+ALTER TABLE "AutomationSchedule" ADD COLUMN "lastRunStatus" TEXT;
+ALTER TABLE "AutomationSchedule" ADD COLUMN "failureCount" INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE "AutomationSchedule" ADD COLUMN "autoPauseAfterFailures" INTEGER;
+ALTER TABLE "AutomationRun" ADD COLUMN "trigger" TEXT NOT NULL DEFAULT 'scheduled';
+ALTER TABLE "AutomationRun" ADD COLUMN "durationMs" INTEGER;
+ALTER TABLE "AutomationRun" ADD COLUMN "outputConversationId" TEXT;
+CREATE TABLE "AutomationNotification" ("id" TEXT NOT NULL, "userId" TEXT NOT NULL, "scheduleId" TEXT, "runId" TEXT, "type" TEXT NOT NULL, "title" TEXT NOT NULL, "body" TEXT NOT NULL, "readAt" TIMESTAMP(3), "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "AutomationNotification_pkey" PRIMARY KEY ("id"));
+CREATE INDEX "AutomationNotification_userId_readAt_createdAt_idx" ON "AutomationNotification"("userId", "readAt", "createdAt");
+CREATE INDEX "AutomationNotification_scheduleId_idx" ON "AutomationNotification"("scheduleId");
+CREATE INDEX "AutomationNotification_runId_idx" ON "AutomationNotification"("runId");
+ALTER TABLE "AutomationNotification" ADD CONSTRAINT "AutomationNotification_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;

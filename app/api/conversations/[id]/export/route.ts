@@ -1,6 +1,7 @@
 import { auth } from "@clerk/nextjs/server";
 import { requireUser } from "@/features/auth/action/require-user";
 import { prisma } from "@/lib/db";
+import { checkRateLimit } from "@/lib/rate-limit";
 import {
   formatExportJson,
   formatExportMarkdown,
@@ -16,6 +17,21 @@ export async function GET(req: Request, context: RouteContext) {
   await auth.protect();
   const user = await requireUser();
   const { id } = await context.params;
+
+  // PDF rendering is CPU/memory intensive; rate limit all export formats.
+  const rate = await checkRateLimit(`export:${user.id}`, 15, 60_000);
+  if (rate.unavailable) {
+    return new Response("Export service temporarily unavailable", {
+      status: 503,
+      headers: { "Retry-After": String(rate.retryAfterSeconds) },
+    });
+  }
+  if (!rate.allowed) {
+    return new Response("Too many export requests. Please slow down.", {
+      status: 429,
+      headers: { "Retry-After": String(rate.retryAfterSeconds) },
+    });
+  }
 
   const url = new URL(req.url);
   const format = (url.searchParams.get("format") || "md").toLowerCase();
@@ -111,6 +127,7 @@ export async function GET(req: Request, context: RouteContext) {
         "Content-Type": "application/pdf",
         "Content-Disposition": `attachment; filename="${sanitizeExportFilename(conversation.title, "pdf")}"`,
         "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
       },
     });
   }
@@ -123,6 +140,7 @@ export async function GET(req: Request, context: RouteContext) {
         "Content-Type": "application/json; charset=utf-8",
         "Content-Disposition": `attachment; filename="${sanitizeExportFilename(conversation.title, "json")}"`,
         "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
       },
     });
   }
@@ -135,6 +153,7 @@ export async function GET(req: Request, context: RouteContext) {
         "Content-Type": "text/plain; charset=utf-8",
         "Content-Disposition": `attachment; filename="${sanitizeExportFilename(conversation.title, "txt")}"`,
         "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
       },
     });
   }
@@ -146,6 +165,7 @@ export async function GET(req: Request, context: RouteContext) {
       "Content-Type": "text/markdown; charset=utf-8",
       "Content-Disposition": `attachment; filename="${sanitizeExportFilename(conversation.title, "md")}"`,
       "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "private, no-store",
     },
   });
 }

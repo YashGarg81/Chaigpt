@@ -1,6 +1,6 @@
 import { clerkMiddleware, createRouteMatcher } from '@clerk/nextjs/server'
 
-const isPublicRoute = createRouteMatcher(["/sign-in(.*)", "/share(.*)", "/api/share(.*)"])
+const isPublicRoute = createRouteMatcher(["/sign-in(.*)", "/share(.*)", "/api/share(.*)", "/api/cron(.*)"])
 
 /** Clerk authentication middleware; protects all routes except sign-in. */
 export default clerkMiddleware(async (auth, req) => {

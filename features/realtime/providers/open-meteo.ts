@@ -6,46 +6,14 @@ import {
   type NormalizedRealtimeResult,
   type RealtimeProviderRequest,
 } from "../types";
+import { describeWmoWeatherCode } from "../utils/weather-codes";
+
+export { describeWmoWeatherCode };
 
 const OPEN_METEO_HOST = "api.open-meteo.com";
 const OPEN_METEO_GEOCODING_HOST = "geocoding-api.open-meteo.com";
 const WEATHER_CACHE_TTL_SECONDS = 600;
 const GEOCODE_CACHE_TTL_SECONDS = 86_400;
-
-export function describeWmoWeatherCode(code: number | null): string {
-  if (code === null) return "Unknown";
-  const map: Record<number, string> = {
-    0: "Clear sky",
-    1: "Mainly clear",
-    2: "Partly cloudy",
-    3: "Overcast",
-    45: "Fog",
-    48: "Depositing rime fog",
-    51: "Light drizzle",
-    53: "Moderate drizzle",
-    55: "Dense drizzle",
-    56: "Light freezing drizzle",
-    57: "Dense freezing drizzle",
-    61: "Slight rain",
-    63: "Moderate rain",
-    65: "Heavy rain",
-    66: "Light freezing rain",
-    67: "Heavy freezing rain",
-    71: "Slight snow",
-    73: "Moderate snow",
-    75: "Heavy snow",
-    77: "Snow grains",
-    80: "Slight rain showers",
-    81: "Moderate rain showers",
-    82: "Violent rain showers",
-    85: "Slight snow showers",
-    86: "Heavy snow showers",
-    95: "Thunderstorm",
-    96: "Thunderstorm with slight hail",
-    99: "Thunderstorm with heavy hail",
-  };
-  return map[code] ?? `WMO code ${code}`;
-}
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -88,6 +56,15 @@ export function normalizeOpenMeteoGeocodingResponse(
   raw: unknown,
   query: string
 ): { query: string; matches: GeocodedLocationMatch[]; ambiguous: boolean } {
+  // Open-Meteo omits results for a successful search with no matches.
+  if (
+    isRecord(raw) &&
+    !("results" in raw) &&
+    !Object.keys(raw).some((key) => key !== "generationtime_ms") &&
+    finiteNumber(raw.generationtime_ms) !== null
+  ) {
+    return { query, matches: [], ambiguous: false };
+  }
   if (
     !isRecord(raw) ||
     !Array.isArray(raw.results)
@@ -183,17 +160,18 @@ export async function geocodeWeatherLocation(
   const { value, cacheHit, cachedAt } = await withRealtimeCache(
     cacheKey,
     GEOCODE_CACHE_TTL_SECONDS,
-    async () => {
+    async (signal) => {
       const params = new URLSearchParams({ name: clean, count: String(limit), language: "en", format: "json" });
       const raw = await executeGuardedProviderGetJson<unknown>({
         policy: PROVIDER_POLICIES["open-meteo"],
         operation: "geocode",
         url: `https://${OPEN_METEO_GEOCODING_HOST}/v1/search?${params.toString()}`,
         allowedHostnames: [OPEN_METEO_GEOCODING_HOST],
-        ctx,
+        ctx: { ...ctx, signal },
       });
       return normalizeOpenMeteoGeocodingResponse(raw, clean);
-    }
+    },
+    { signal: ctx.signal, providerId: "open-meteo" }
   );
 
   return {
@@ -549,7 +527,7 @@ export async function getOpenMeteoWeather(
   const { value, cacheHit, cachedAt } = await withRealtimeCache<NormalizedWeatherData>(
     cacheKey,
     WEATHER_CACHE_TTL_SECONDS,
-    async () => {
+    async (signal) => {
       const params = new URLSearchParams({
         latitude: String(input.latitude),
         longitude: String(input.longitude),
@@ -569,11 +547,12 @@ export async function getOpenMeteoWeather(
         operation: "forecast",
         url,
         allowedHostnames: [OPEN_METEO_HOST],
-        ctx,
+        ctx: { ...ctx, signal },
       });
 
       return normalizeOpenMeteoResponse(raw, input, timezone);
-    }
+    },
+    { signal: ctx.signal, providerId: "open-meteo" }
   );
 
   return {

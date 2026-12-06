@@ -3,10 +3,19 @@
 import Link from "next/link";
 import { useState } from "react";
 import { OlaMapsWebSdkComponent } from "./ola-maps-sdk/ola-maps-web-sdk-component";
+import { MapsVoiceAssistant } from "./maps-voice-assistant";
+import { SavedAndSharePanel } from "./saved-and-share-panel";
+import { requestCurrentBrowserLocation } from "../utils/user-location";
+import { filterAndRankNearbyPlaces } from "../utils/phase6-intelligence";
 
 interface PlaceSuggestion {
   placeId: string;
-  description: string;
+  name: string;
+  address: string;
+  category?: string | null;
+  distanceMeters?: number | null;
+  latitude: number | null;
+  longitude: number | null;
 }
 
 interface SelectedPlace {
@@ -57,6 +66,13 @@ function isRouteCoordinate(value: unknown): value is [number, number] {
   );
 }
 
+async function readDeviceOrigin() {
+  const { latitude, longitude, accuracyMeters } =
+    await requestCurrentBrowserLocation(true);
+  const accuracy = accuracyMeters === undefined ? "" : ` (±${Math.round(accuracyMeters)} m)`;
+  return { latitude, longitude, label: `My current location${accuracy}` };
+}
+
 export function OlaMapsExplorer() {
   const [query, setQuery] = useState("");
   const [originQuery, setOriginQuery] = useState("");
@@ -77,10 +93,36 @@ export function OlaMapsExplorer() {
   } | null>(null);
   const [zoom, setZoom] = useState(2);
   const [travelMode, setTravelMode] = useState<TravelMode>("driving");
+  // Real device location, captured on demand. Preferred over the typed origin.
+  const [useDeviceOrigin, setUseDeviceOrigin] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [fullscreenError, setFullscreenError] = useState<string | null>(null);
+
+  async function handleUseMyLocation() {
+    setLocating(true);
+    setError(null);
+    try {
+      const origin = await readDeviceOrigin();
+      setUseDeviceOrigin(true);
+      setRouteInfo(null);
+      setRouteOrigin(origin);
+      setZoom(14);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to get your current location."
+      );
+    } finally {
+      setLocating(false);
+    }
+  }
 
   async function resolveOrigin() {
+    if (useDeviceOrigin) return readDeviceOrigin();
+
     const query = originQuery.trim();
-    if (!query) throw new Error("Enter an origin location first.");
+    if (!query) throw new Error("Enter an origin location or use your current location.");
 
     const res = await fetch("/api/maps", {
       method: "POST",
@@ -120,9 +162,10 @@ export function OlaMapsExplorer() {
     };
   }
 
-  async function handleSearch(e: React.FormEvent) {
+  async function handleSearch(e: React.FormEvent, overrideQuery?: string) {
     e.preventDefault();
-    if (!query.trim()) {
+    const effectiveQuery = (overrideQuery ?? query).trim();
+    if (!effectiveQuery) {
       setError("Enter a place or landmark to search.");
       return;
     }
@@ -136,7 +179,7 @@ export function OlaMapsExplorer() {
       const res = await fetch("/api/maps", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "autocomplete", query: query.trim() }),
+        body: JSON.stringify({ action: "autocomplete", query: effectiveQuery }),
       });
       const json = await readMapsResponse(res);
       if (!res.ok) {
@@ -155,7 +198,13 @@ export function OlaMapsExplorer() {
           ) {
             return [];
           }
-          return [{ placeId: item.placeId, description: item.description }];
+          return [{
+            placeId: item.placeId,
+            name: item.description,
+            address: "",
+            latitude: null,
+            longitude: null,
+          }];
         })
       );
     } catch (err) {
@@ -246,16 +295,27 @@ export function OlaMapsExplorer() {
       }
       const data = isJsonRecord(json.data) ? json.data : null;
       const places = Array.isArray(data?.places) ? data.places : [];
+      const ranked = filterAndRankNearbyPlaces(
+        places.map((place): { id: string; name: string; category?: string | null; distanceMeters?: number | null } => ({
+          id: place.placeId,
+          name: place.name,
+          category: Array.isArray(place.types) && place.types.length > 0 ? place.types[0] : undefined,
+          distanceMeters: typeof place.distanceMeters === "number" ? place.distanceMeters : null,
+        })),
+        { maxDistanceMeters: undefined }
+      );
       setSuggestions(
-        places.flatMap((place): PlaceSuggestion[] => {
-          if (
-            !isJsonRecord(place) ||
-            typeof place.placeId !== "string" ||
-            typeof place.name !== "string"
-          ) {
-            return [];
-          }
-          return [{ placeId: place.placeId, description: place.name }];
+        ranked.map((place) => {
+          const match = places.find((p) => p.placeId === place.id);
+          return {
+            placeId: place.id,
+            name: place.name,
+            address: match?.address ?? "",
+            category: match?.types && match.types.length > 0 ? match.types[0] : null,
+            distanceMeters: place.distanceMeters ?? null,
+            latitude: match?.latitude ?? null,
+            longitude: match?.longitude ?? null,
+          };
         })
       );
     } catch (err) {
@@ -349,6 +409,30 @@ export function OlaMapsExplorer() {
           >
             Zoom +
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFullscreenError(null);
+              (async () => {
+                try {
+                  if (document.fullscreenElement) {
+                    await document.exitFullscreen?.();
+                  } else {
+                    await document.documentElement.requestFullscreen?.();
+                  }
+                } catch (err) {
+                  setFullscreenError(
+                    err instanceof Error
+                      ? err.message
+                      : "Fullscreen was rejected by the browser or is not supported on this device."
+                  );
+                }
+              })();
+            }}
+            className="rounded border px-3 py-1 text-sm"
+          >
+            Fullscreen
+          </button>
         </div>
       </div>
 
@@ -363,18 +447,27 @@ export function OlaMapsExplorer() {
         />
         <button
           type="submit"
-          disabled={loading}
+          disabled={loading || locating}
           className="rounded bg-primary px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50"
         >
           {loading ? "Searching..." : "Search"}
         </button>
         <button
           type="button"
-          disabled={loading}
+          disabled={loading || locating}
           onClick={handleNearby}
           className="rounded border px-3 py-2 text-sm font-medium hover:bg-muted disabled:opacity-50"
         >
           Nearby
+        </button>
+        <button
+          type="button"
+          disabled={loading || locating}
+          onClick={() => void handleUseMyLocation()}
+          title="Fetch your real, current device location"
+          className="rounded border px-3 py-2 text-sm font-medium hover:bg-muted disabled:opacity-50"
+        >
+          {locating ? "Locating..." : "Use my location"}
         </button>
       </form>
 
@@ -382,12 +475,15 @@ export function OlaMapsExplorer() {
         <input
           type="text"
           value={originQuery}
+          disabled={loading || locating}
           onChange={(e) => {
             setOriginQuery(e.target.value);
+            // Typing an origin overrides a previously captured device location.
+            setUseDeviceOrigin(false);
             setRouteInfo(null);
             setRouteOrigin(null);
           }}
-          placeholder="Enter an origin for nearby search or directions"
+          placeholder="Enter an origin, or use your current location"
           aria-label="Origin location"
           className="rounded border bg-background px-3 py-2 text-sm"
         />
@@ -417,6 +513,11 @@ export function OlaMapsExplorer() {
           {error}
         </div>
       )}
+      {fullscreenError && (
+        <div className="rounded border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
+          {fullscreenError}
+        </div>
+      )}
 
       <div className="grid gap-4 md:grid-cols-3">
         <div className="rounded border p-3 md:col-span-1">
@@ -432,7 +533,17 @@ export function OlaMapsExplorer() {
                     onClick={() => handleSelect(s.placeId)}
                     className="w-full rounded border p-2 text-left text-xs hover:bg-muted"
                   >
-                    {s.description}
+                    <div className="font-medium">{s.name}</div>
+                    {s.address ? (
+                      <div className="text-xs text-muted-foreground truncate">{s.address}</div>
+                    ) : null}
+                    {typeof s.distanceMeters === "number" ? (
+                      <div className="text-xs text-muted-foreground">
+                        {s.distanceMeters >= 1000 ? `${(s.distanceMeters / 1000).toFixed(1)} km` : `${Math.round(s.distanceMeters)} m`}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-muted-foreground">Distance unavailable</div>
+                    )}
                   </button>
                 </li>
               ))}
@@ -456,12 +567,26 @@ export function OlaMapsExplorer() {
               center={
                 selected?.latitude != null && selected?.longitude != null
                   ? [selected.longitude, selected.latitude]
-                  : routeOrigin
-                    ? [routeOrigin.longitude, routeOrigin.latitude]
-                    : undefined
+                  : suggestions.find((s) => s.latitude != null && s.longitude != null)
+                    ? [
+                        suggestions.find((s) => s.latitude != null && s.longitude != null)!.longitude!,
+                        suggestions.find((s) => s.latitude != null && s.longitude != null)!.latitude!,
+                      ]
+                    : routeOrigin
+                      ? [routeOrigin.longitude, routeOrigin.latitude]
+                      : undefined
               }
               zoom={zoom}
               markers={[
+                ...suggestions
+                  .filter((s) => s.latitude != null && s.longitude != null)
+                  .slice(0, 12)
+                  .map((s) => ({
+                    lat: s.latitude!,
+                    lng: s.longitude!,
+                    label: s.name,
+                    color: "#3b82f6",
+                  })),
                 ...(selected?.latitude != null && selected?.longitude != null
                   ? [{ lat: selected.latitude, lng: selected.longitude, label: selected.name, color: "#ef4444" }]
                   : []),
@@ -492,7 +617,7 @@ export function OlaMapsExplorer() {
                   <button
                     type="button"
                     onClick={handleDirections}
-                    disabled={loading}
+                    disabled={loading || locating}
                     className="rounded border px-2 py-1 text-xs font-medium hover:bg-muted"
                   >
                     Get Directions
@@ -518,6 +643,16 @@ export function OlaMapsExplorer() {
           )}
         </div>
       </div>
+      <MapsVoiceAssistant
+        onSearchQuery={(q) => {
+          setQuery(q);
+          void handleSearch({ preventDefault: () => {} } as React.FormEvent, q);
+        }}
+        onNearbySearch={() => {
+          void handleNearby();
+        }}
+      />
+      <SavedAndSharePanel />
     </div>
   );
 }

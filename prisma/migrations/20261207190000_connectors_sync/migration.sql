@@ -1,0 +1,7 @@
+CREATE TABLE "ConnectorResource" ("id" TEXT NOT NULL, "userId" TEXT NOT NULL, "provider" TEXT NOT NULL, "externalId" TEXT NOT NULL, "name" TEXT NOT NULL, "resourceType" TEXT NOT NULL, "selected" BOOLEAN NOT NULL DEFAULT true, "metadata" JSONB NOT NULL, "lastSyncedAt" TIMESTAMP(3), "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL, CONSTRAINT "ConnectorResource_pkey" PRIMARY KEY ("id"));
+CREATE TABLE "SyncRun" ("id" TEXT NOT NULL, "userId" TEXT NOT NULL, "provider" TEXT NOT NULL, "status" TEXT NOT NULL DEFAULT 'queued', "attempts" INTEGER NOT NULL DEFAULT 0, "error" TEXT, "startedAt" TIMESTAMP(3), "completedAt" TIMESTAMP(3), "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "SyncRun_pkey" PRIMARY KEY ("id"));
+CREATE INDEX "ConnectorResource_userId_provider_selected_idx" ON "ConnectorResource"("userId", "provider", "selected");
+CREATE UNIQUE INDEX "ConnectorResource_userId_provider_externalId_key" ON "ConnectorResource"("userId", "provider", "externalId");
+CREATE INDEX "SyncRun_userId_provider_status_idx" ON "SyncRun"("userId", "provider", "status");
+ALTER TABLE "ConnectorResource" ADD CONSTRAINT "ConnectorResource_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "SyncRun" ADD CONSTRAINT "SyncRun_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;

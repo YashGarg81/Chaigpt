@@ -14,59 +14,11 @@ type MapsActionInput =
       mode: "driving" | "walking" | "bike" | "auto";
     };
 
-export class MapsRequestBodyTooLargeError extends Error {
-  constructor() {
-    super("Maps request body exceeds the allowed size");
-    this.name = "MapsRequestBodyTooLargeError";
-  }
-}
-
-export class InvalidMapsRequestBodyEncodingError extends Error {
-  constructor() {
-    super("Maps request body is not valid UTF-8");
-    this.name = "InvalidMapsRequestBodyEncodingError";
-  }
-}
-
-export async function readMapsRequestBody(
-  request: Request,
-  maxBytes: number
-): Promise<string> {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
-    throw new RangeError("maxBytes must be a positive safe integer");
-  }
-  if (!request.body) return "";
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel();
-        throw new MapsRequestBodyTooLargeError();
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const bodyBytes = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bodyBytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bodyBytes);
-  } catch {
-    throw new InvalidMapsRequestBodyEncodingError();
-  }
-}
+export {
+  RequestBodyTooLargeError as MapsRequestBodyTooLargeError,
+  InvalidRequestBodyEncodingError as InvalidMapsRequestBodyEncodingError,
+  readBoundedRequestBody as readMapsRequestBody,
+} from "@/lib/request-body";
 
 function invalidInput(message: string): never {
   throw new RealtimeProviderError("INVALID_INPUT", "ola-maps", message, {

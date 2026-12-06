@@ -66,6 +66,7 @@ export class WhisperCompatibleProvider implements AudioTranscriptionProvider {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}` },
       body: form,
+      signal: AbortSignal.timeout(120_000),
     });
 
     if (!res.ok) {
@@ -146,6 +147,7 @@ export class OpenRouterAudioProvider implements AudioTranscriptionProvider {
           },
         ],
       }),
+      signal: AbortSignal.timeout(120_000),
     });
 
     if (!res.ok) {

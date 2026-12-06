@@ -1,7 +1,20 @@
 import { prisma } from "@/lib/db";
 
-export const DEFAULT_MONTHLY_TOKEN_LIMIT = Number(
-  process.env.USER_MONTHLY_TOKEN_LIMIT || 500_000
+const DEFAULT_TOKEN_LIMIT = 500_000;
+
+/**
+ * Parses `USER_MONTHLY_TOKEN_LIMIT`, rejecting NaN/negative/non-integer
+ * values and empty strings (which `Number()` would silently coerce).
+ */
+function parseMonthlyTokenLimit(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_TOKEN_LIMIT;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) return DEFAULT_TOKEN_LIMIT;
+  return n;
+}
+
+export const DEFAULT_MONTHLY_TOKEN_LIMIT = parseMonthlyTokenLimit(
+  process.env.USER_MONTHLY_TOKEN_LIMIT
 );
 const PERIOD_DAYS = 30;
 
@@ -25,18 +38,20 @@ function nextPeriodEnd(from: Date): Date {
  */
 export async function getUserQuotaStatus(userId: string): Promise<QuotaStatus> {
   const now = new Date();
-  let quota = await prisma.userQuota.findUnique({ where: { userId } });
+  // 5.11: race-safe initialization — two concurrent requests must not both
+  // try to create the same user's quota row.
+  let quota = await prisma.userQuota.upsert({
+    where: { userId },
+    create: {
+      userId,
+      monthlyLimit: DEFAULT_MONTHLY_TOKEN_LIMIT,
+      periodStart: now,
+      periodEnd: nextPeriodEnd(now),
+    },
+    update: {},
+  });
 
-  if (!quota) {
-    quota = await prisma.userQuota.create({
-      data: {
-        userId,
-        monthlyLimit: DEFAULT_MONTHLY_TOKEN_LIMIT,
-        periodStart: now,
-        periodEnd: nextPeriodEnd(now),
-      },
-    });
-  } else if (now >= quota.periodEnd) {
+  if (now >= quota.periodEnd) {
     quota = await prisma.userQuota.update({
       where: { userId },
       data: {
@@ -127,10 +142,14 @@ export async function reserveQuotaForRequest(params: {
       tx.quotaReservation.aggregate({
         where: {
           userId: params.userId,
-          status: "RESERVED",
           periodStart: quota.periodStart,
           periodEnd: quota.periodEnd,
-          expiresAt: { gt: now },
+          // P0-04: count not-yet-reconciled reservations too, so quota
+          // isn't released from accounting before actual usage is known.
+          OR: [
+            { status: "RESERVED", expiresAt: { gt: now } },
+            { status: "PENDING_RECONCILIATION" },
+          ],
         },
         _sum: { reservedTokens: true },
       }),
@@ -183,19 +202,49 @@ export async function settleQuotaReservation(params: {
   outputTokens: number;
   isEstimated: boolean;
 }): Promise<{ recorded: boolean; duplicate?: boolean }> {
-  const res = await recordTokenUsage(params);
   const actualTokens = Math.max(0, Math.floor(params.inputTokens)) + Math.max(0, Math.floor(params.outputTokens));
-  await prisma.quotaReservation
-    .updateMany({
+  // Record usage first; remember (don't silently swallow) a ledger error.
+  let usageResult: { recorded: boolean; duplicate?: boolean };
+  let usageError: unknown = null;
+  try {
+    usageResult = await recordTokenUsage(params);
+  } catch (err) {
+    usageResult = { recorded: false };
+    usageError = err;
+  }
+  // M1/L11: do NOT swallow reservation-settle errors. Only mark SETTLED when
+  // usage was recorded (or already present); otherwise PENDING_RECONCILIATION.
+  const settledStatus = usageError ? "PENDING_RECONCILIATION" : "SETTLED";
+  try {
+    await prisma.quotaReservation.updateMany({
       where: {
         requestId: params.requestId,
         userId: params.userId,
         status: { in: ["RESERVED", "PENDING_RECONCILIATION"] },
       },
-      data: { status: "SETTLED", actualTokens, settledAt: new Date() },
+      data: { status: settledStatus, actualTokens, ...(settledStatus === "SETTLED" ? { settledAt: new Date() } : {}) },
+    });
+  } catch {
+    // leave reservation for reconcileStaleQuotaReservations
+  }
+  if (usageError) throw usageError;
+  return usageResult;
+}
+
+/**
+ * Renews a `RESERVED` reservation's expiry while a long generation is active,
+ * so it can't expire before usage is known. No-op if already settled/released.
+ */
+export async function renewQuotaReservation(params: {
+  userId: string;
+  requestId: string;
+}): Promise<void> {
+  await prisma.quotaReservation
+    .updateMany({
+      where: { requestId: params.requestId, userId: params.userId, status: "RESERVED" },
+      data: { expiresAt: new Date(Date.now() + RESERVATION_TTL_MS) },
     })
     .catch(() => {});
-  return res;
 }
 
 export async function markQuotaReservationPendingReconciliation(params: {
@@ -208,6 +257,59 @@ export async function markQuotaReservationPendingReconciliation(params: {
       data: { status: "PENDING_RECONCILIATION" },
     })
     .catch(() => {});
+}
+
+/**
+ * Reconciliation sweep (P0-04). Resolves stale, unsettled reservations:
+ * - `RESERVED` past expiry with matching recorded token usage -> SETTLED.
+ * - `RESERVED` past expiry with no usage -> RELEASED.
+ * - `PENDING_RECONCILIATION` older than `staleAfterMs` with recorded usage ->
+ *   SETTLED; otherwise RELEASED.
+ * Returns counts. Intended to be invoked by a scheduler / cron.
+ */
+export async function reconcileStaleQuotaReservations(params?: {
+  userId?: string;
+  staleAfterMs?: number;
+  now?: Date;
+}): Promise<{ settled: number; released: number }> {
+  const now = params?.now ?? new Date();
+  const staleAfterMs = params?.staleAfterMs ?? RESERVATION_TTL_MS;
+  const staleBefore = new Date(now.getTime() - staleAfterMs);
+
+  const where = {
+    ...(params?.userId ? { userId: params.userId } : {}),
+    OR: [
+      { status: "RESERVED", expiresAt: { lte: now } },
+      { status: "PENDING_RECONCILIATION", updatedAt: { lte: staleBefore } },
+    ],
+  };
+
+  const stale = await prisma.quotaReservation.findMany({ where, take: 500 });
+  let settled = 0;
+  let released = 0;
+
+  for (const r of stale) {
+    const usage = await prisma.tokenUsage.aggregate({
+      where: { userId: r.userId, requestId: r.requestId },
+      _sum: { totalTokens: true },
+    });
+    const actual = usage._sum.totalTokens ?? null;
+    if (actual !== null && actual > 0) {
+      await prisma.quotaReservation.updateMany({
+        where: { id: r.id, status: { in: ["RESERVED", "PENDING_RECONCILIATION"] } },
+        data: { status: "SETTLED", actualTokens: actual, settledAt: new Date() },
+      });
+      settled += 1;
+    } else {
+      await prisma.quotaReservation.updateMany({
+        where: { id: r.id, status: { in: ["RESERVED", "PENDING_RECONCILIATION"] } },
+        data: { status: "RELEASED" },
+      });
+      released += 1;
+    }
+  }
+
+  return { settled, released };
 }
 
 export async function releaseQuotaReservation(params: {

@@ -1,0 +1,5 @@
+CREATE TABLE "SessionSummary" ("id" TEXT NOT NULL, "userId" TEXT NOT NULL, "folderId" TEXT, "conversationId" TEXT, "summary" TEXT NOT NULL, "sourceRefs" JSONB NOT NULL, "startedAt" TIMESTAMP(3) NOT NULL, "endedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "SessionSummary_pkey" PRIMARY KEY ("id"));
+CREATE INDEX "SessionSummary_userId_folderId_endedAt_idx" ON "SessionSummary"("userId", "folderId", "endedAt");
+ALTER TABLE "SessionSummary" ADD CONSTRAINT "SessionSummary_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "SessionSummary" ADD CONSTRAINT "SessionSummary_folderId_fkey" FOREIGN KEY ("folderId") REFERENCES "ConversationFolder"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "SessionSummary" ADD CONSTRAINT "SessionSummary_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "Conversation"("id") ON DELETE SET NULL ON UPDATE CASCADE;

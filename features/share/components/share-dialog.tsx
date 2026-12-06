@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Check, Copy, Link2, Trash2, X } from "lucide-react";
+import { CollaborationPanel } from "@/features/collaboration/components/collaboration-panel";
 
 interface ShareItem {
   id: string;
@@ -23,7 +24,6 @@ export function ShareDialog({ conversationId, open, onClose }: ShareDialogProps)
   const [shares, setShares] = useState<ShareItem[]>([]);
   const [createdUrl, setCreatedUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [password, setPassword] = useState("");
   const [expiresInHours, setExpiresInHours] = useState<string>("");
   const [isCreating, setIsCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -64,7 +64,6 @@ export function ShareDialog({ conversationId, open, onClose }: ShareDialogProps)
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            password: password.trim() || null,
             expiresInHours: expiresInHours ? Number(expiresInHours) : null,
           }),
         }
@@ -76,7 +75,6 @@ export function ShareDialog({ conversationId, open, onClose }: ShareDialogProps)
       }
       const fullUrl = `${window.location.origin}${data.shareUrl}`;
       setCreatedUrl(fullUrl);
-      setPassword("");
       setExpiresInHours("");
       const listRes = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/shares`);
       if (listRes.ok) {
@@ -105,9 +103,13 @@ export function ShareDialog({ conversationId, open, onClose }: ShareDialogProps)
 
   async function handleCopy() {
     if (!createdUrl) return;
-    await navigator.clipboard.writeText(createdUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    try {
+      await navigator.clipboard.writeText(createdUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setError("Clipboard access is unavailable. Select and copy the link manually.");
+    }
   }
 
   return (
@@ -134,24 +136,16 @@ export function ShareDialog({ conversationId, open, onClose }: ShareDialogProps)
         </div>
 
         <div className="mt-4 space-y-3 text-sm">
-          <div className="grid grid-cols-2 gap-2">
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Optional password"
-              className="rounded-md border bg-background px-3 py-1.5 text-xs"
-            />
-            <select
-              value={expiresInHours}
-              onChange={(e) => setExpiresInHours(e.target.value)}
-              className="rounded-md border bg-background px-3 py-1.5 text-xs"
-            >
-              <option value="">No expiration</option>
-              <option value="24">Expires in 24h</option>
-              <option value="168">Expires in 7 days</option>
-            </select>
-          </div>
+          <select
+            aria-label="Share link expiration"
+            value={expiresInHours}
+            onChange={(e) => setExpiresInHours(e.target.value)}
+            className="w-full rounded-md border bg-background px-3 py-1.5 text-xs"
+          >
+            <option value="">No expiration</option>
+            <option value="24">Expires in 24h</option>
+            <option value="168">Expires in 7 days</option>
+          </select>
 
           <button
             type="button"
@@ -194,7 +188,7 @@ export function ShareDialog({ conversationId, open, onClose }: ShareDialogProps)
                 >
                   <div className="truncate">
                     <span className="font-medium">{s.branchId}</span>
-                    {s.hasPassword && " · 🔒"}
+                    {s.hasPassword && " · Password protected"}
                     {s.revokedAt ? " · Revoked" : " · Active"}
                   </div>
                   {!s.revokedAt && (
@@ -212,6 +206,7 @@ export function ShareDialog({ conversationId, open, onClose }: ShareDialogProps)
             </div>
           )}
         </div>
+        <CollaborationPanel conversationId={conversationId} />
       </div>
     </div>
   );

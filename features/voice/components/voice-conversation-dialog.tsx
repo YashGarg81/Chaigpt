@@ -48,11 +48,14 @@ export function VoiceConversationDialog({
   const sttRef = useRef<ReturnType<typeof createSttSession>>(null);
   const ttsQueueRef = useRef(new SpeechQueue());
   const prevStreamingRef = useRef(false);
+  const sessionIdRef = useRef(0);
+  const submittedSessionRef = useRef<number | null>(null);
 
   const personality =
     VOICE_PERSONALITIES.find((p) => p.id === personalityId) ?? VOICE_PERSONALITIES[0];
 
   const stopAll = useCallback(() => {
+    sessionIdRef.current += 1;
     sttRef.current?.abort();
     sttRef.current = null;
     ttsQueueRef.current.interrupt();
@@ -62,11 +65,22 @@ export function VoiceConversationDialog({
 
   useEffect(() => {
     if (!open) {
+      sessionIdRef.current += 1;
       sttRef.current?.abort();
       sttRef.current = null;
       ttsQueueRef.current.interrupt();
     }
   }, [open]);
+
+  useEffect(() => {
+    const ttsQueue = ttsQueueRef.current;
+    return () => {
+      sessionIdRef.current += 1;
+      sttRef.current?.abort();
+      sttRef.current = null;
+      ttsQueue.interrupt();
+    };
+  }, []);
 
   useEffect(() => {
     if (prevStreamingRef.current && !isStreaming && open && ttsEnabled && lastAssistantText) {
@@ -89,12 +103,14 @@ export function VoiceConversationDialog({
       return;
     }
     if (muted) return;
+    const currentSessionId = ++sessionIdRef.current;
     sttRef.current?.abort();
     sttRef.current = null;
     ttsQueueRef.current.interrupt();
     setTranscript("");
 
     const probe = await probeMicrophoneAccess();
+    if (sessionIdRef.current !== currentSessionId) return;
     if (!probe.ok) {
       setVoiceState("ERROR");
       setError(probe.reason);
@@ -102,25 +118,46 @@ export function VoiceConversationDialog({
     }
 
     sttRef.current = createSttSession(language, {
-      onStart: () => setVoiceState("LISTENING"),
+      onStart: () => {
+        if (sessionIdRef.current !== currentSessionId) return;
+        setVoiceState("LISTENING");
+      },
       onInterim: (text) => {
+        if (sessionIdRef.current !== currentSessionId) return;
         setVoiceState("TRANSCRIBING");
         setTranscript(text);
       },
       onFinal: (text) => {
+        if (sessionIdRef.current !== currentSessionId) return;
+        if (submittedSessionRef.current === currentSessionId) return;
+        submittedSessionRef.current = currentSessionId;
         setTranscript(text);
         setVoiceState("THINKING");
         onSendTranscript(text);
       },
       onError: (msg) => {
+        if (sessionIdRef.current !== currentSessionId) return;
         setVoiceState("ERROR");
         setError(msg);
       },
       onEnd: () => {
+        if (sessionIdRef.current !== currentSessionId) return;
         setVoiceState((prev) => (prev === "LISTENING" || prev === "TRANSCRIBING" ? "IDLE" : prev));
       },
     });
-    sttRef.current?.start();
+    try {
+      sttRef.current?.start();
+    } catch (err) {
+      // start() can throw synchronously (already started, permission revoked).
+      sttRef.current?.abort();
+      sttRef.current = null;
+      setVoiceState("ERROR");
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not start speech recognition. Please try again."
+      );
+    }
   };
 
   const handleInterrupt = () => {

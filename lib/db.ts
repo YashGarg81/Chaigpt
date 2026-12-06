@@ -13,15 +13,18 @@ const globalForPrisma = globalThis as unknown as {
  *
  * @throws {Error} When `DATABASE_URL` is not set.
  */
-function createPrismaClient() {
+export function createPrismaClient() {
   const url = getRequiredEnv("DATABASE_URL");
   const adapter = new PrismaPg({ connectionString: url });
   return new PrismaClient({ adapter });
 }
 
 
-/** Singleton Prisma client; reused in development to avoid hot-reload connection leaks. */
-export const prisma = globalForPrisma.prisma ?? createPrismaClient();
+/** Singleton Prisma client; reused in development to avoid hot-reload connection leaks,
+ *  and automatically refreshed if a newly generated model (e.g. userMemory) is missing. */
+const cached = globalForPrisma.prisma;
+export const prisma =
+  cached && "userMemory" in cached ? cached : createPrismaClient();
 
 
 if(process.env.NODE_ENV !== "production"){

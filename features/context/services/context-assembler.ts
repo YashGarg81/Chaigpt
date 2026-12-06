@@ -30,6 +30,8 @@ export interface AttachmentContextInput {
 }
 
 export interface ContextAssemblyRequest {
+  shared?: boolean;
+  modelContext?: import("../utils/token-budget").ModelContextConfig;
   conversationId: string;
   userId: string;
   branchId?: string | null;
@@ -110,7 +112,7 @@ export async function assembleChatContext(
       where: {
         conversationId: req.conversationId,
         branchId: branchKey,
-        userId: req.userId,
+        ...(req.shared ? { coveredMessageCount: 0 } : { userId: req.userId }),
       },
       select: {
         summaryText: true,
@@ -121,6 +123,7 @@ export async function assembleChatContext(
 
   const budget = calculateTokenBudget({
     modelId: req.modelId,
+    config: req.modelContext,
     systemText: baseSystem,
     currentUserText,
     attachmentTextTokens: rawAttachmentTokens,
@@ -135,10 +138,8 @@ export async function assembleChatContext(
   for (let i = historyMessages.length - 1; i >= 0; i--) {
     const msg = historyMessages[i];
     const msgTokens = estimateTextTokens(extractMessageText(msg)) + 8;
-    if (
-      selectedRecent.length > 0 &&
-      usedRecentTokens + msgTokens > budget.recentMessagesTokens
-    ) {
+    // 3.3: enforce the recent-message budget, including on the first message.
+    if (usedRecentTokens + msgTokens > budget.recentMessagesTokens) {
       break;
     }
     selectedRecent.unshift(msg);
@@ -167,8 +168,15 @@ export async function assembleChatContext(
   const systemParts = [baseSystem];
   let summaryText: string | undefined;
 
-  if (existingSummary?.summaryText && olderMessages.length > 0) {
-    const formatted = formatSummaryContext(existingSummary.summaryText);
+  if (existingSummary?.summaryText && (existingSummary.coveredMessageCount === 0 || olderMessages.length > 0)) {
+    // 3.3: truncate the summary to its allocated token budget (conservative
+    // ~3.5 chars/token, reserve a little for framing).
+    const summaryCharBudget = Math.max(200, Math.floor(budget.summaryTokens * 3.5) - 64);
+    const truncatedSummary =
+      existingSummary.summaryText.length > summaryCharBudget
+        ? `${existingSummary.summaryText.slice(0, summaryCharBudget)}…`
+        : existingSummary.summaryText;
+    const formatted = formatSummaryContext(truncatedSummary);
     if (formatted) {
       systemParts.push(formatted);
       summaryText = existingSummary.summaryText;

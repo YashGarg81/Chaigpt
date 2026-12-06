@@ -1,0 +1,10 @@
+ALTER TABLE "ConversationFolder" ADD COLUMN "archivedAt" TIMESTAMP(3), ADD COLUMN "description" TEXT, ADD COLUMN "goals" TEXT, ADD COLUMN "status" TEXT NOT NULL DEFAULT 'active', ADD COLUMN "tags" JSONB;
+CREATE TABLE "ProjectSummary" ("id" TEXT NOT NULL, "folderId" TEXT NOT NULL, "version" INTEGER NOT NULL DEFAULT 1, "content" TEXT NOT NULL, "sourceIds" JSONB, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "ProjectSummary_pkey" PRIMARY KEY ("id"));
+CREATE TABLE "ActivityEvent" ("id" TEXT NOT NULL, "folderId" TEXT NOT NULL, "userId" TEXT NOT NULL, "type" TEXT NOT NULL, "payload" JSONB NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT "ActivityEvent_pkey" PRIMARY KEY ("id"));
+CREATE INDEX "ProjectSummary_folderId_createdAt_idx" ON "ProjectSummary"("folderId", "createdAt");
+CREATE UNIQUE INDEX "ProjectSummary_folderId_version_key" ON "ProjectSummary"("folderId", "version");
+CREATE INDEX "ActivityEvent_userId_folderId_createdAt_idx" ON "ActivityEvent"("userId", "folderId", "createdAt");
+CREATE INDEX "ConversationFolder_userId_status_updatedAt_idx" ON "ConversationFolder"("userId", "status", "updatedAt");
+ALTER TABLE "ProjectSummary" ADD CONSTRAINT "ProjectSummary_folderId_fkey" FOREIGN KEY ("folderId") REFERENCES "ConversationFolder"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "ActivityEvent" ADD CONSTRAINT "ActivityEvent_folderId_fkey" FOREIGN KEY ("folderId") REFERENCES "ConversationFolder"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "ActivityEvent" ADD CONSTRAINT "ActivityEvent_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;

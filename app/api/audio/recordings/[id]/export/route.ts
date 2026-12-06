@@ -21,6 +21,7 @@ export async function GET(req: Request, context: RouteContext) {
     include: {
       transcripts: {
         where: { isOriginal: true },
+        orderBy: { createdAt: "desc" },
         take: 1,
         include: { segments: { orderBy: { sequence: "asc" } } },
       },

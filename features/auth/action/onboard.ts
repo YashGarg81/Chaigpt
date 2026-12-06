@@ -16,7 +16,18 @@ export async function onBoard() {
         throw new Error("Unauthorized")
     }
 
-    const email = clerkUser.emailAddresses[0]?.emailAddress ?? null;
+    // L6: prefer Clerk's primary email, not just the first address on the
+    // account (which may be an unverified alias).
+    const email =
+        clerkUser.emailAddresses.find(
+            (address) =>
+                address.id === clerkUser.primaryEmailAddressId &&
+                address.verification?.status === "verified"
+        )?.emailAddress ??
+        clerkUser.emailAddresses.find((address) => address.id === clerkUser.primaryEmailAddressId)
+            ?.emailAddress ??
+        clerkUser.emailAddresses[0]?.emailAddress ??
+        null;
 
     return prisma.user.upsert({
         where: { clerkId: clerkUser.id },
@@ -27,10 +38,11 @@ export async function onBoard() {
             lastName: clerkUser.lastName,
             imageUrl: clerkUser.imageUrl
         },
+        // Only sync provider-owned identity fields. Names are user-editable in
+        // the app profile, so overwriting them here would silently revert edits
+        // on the next navigation.
         update: {
-            email,
-            firstName: clerkUser.firstName,
-            lastName: clerkUser.lastName,
+            ...(email ? { email } : {}),
             imageUrl: clerkUser.imageUrl
         }
     })

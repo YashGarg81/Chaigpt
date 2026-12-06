@@ -8,8 +8,11 @@ import {
 } from "@/features/realtime/cache";
 import { getOpenMeteoWeather } from "@/features/realtime/providers/open-meteo";
 import { getFrankfurterExchangeRate } from "@/features/realtime/providers/frankfurter";
+import { setRealtimeJsonTransportForTests } from "@/features/realtime/http";
+import { setProviderPolicyRedisForTests } from "@/features/tools/utils/provider-policy";
 import { RealtimeProviderError } from "@/features/realtime/types";
 import { getRegisteredChatTools } from "@/features/tools/utils/tool-registry";
+import { prisma } from "@/lib/db";
 
 describe("Phase 1: Real-Time Contracts, Cache, Weather, Currency & Tool Registry", () => {
   it("handles Redis cache hit, miss, invalidation, malformed JSON, and fail-open errors", async () => {
@@ -74,14 +77,91 @@ describe("Phase 1: Real-Time Contracts, Cache, Weather, Currency & Tool Registry
     }
   });
 
+  it("isolates a departing caller and cancels shared work once all callers leave", async () => {
+    let writes = 0;
+    setRealtimeCacheRedisForTests({
+      get: async () => null,
+      set: async () => { writes++; return "OK"; },
+      del: async () => 0,
+    } as never);
+    try {
+      const first = new AbortController();
+      let calls = 0;
+      let upstream: AbortSignal | undefined;
+      let finish!: (value: string) => void;
+      const fetcher = (signal?: AbortSignal) => {
+        calls++;
+        upstream = signal;
+        return new Promise<string>((resolve) => { finish = resolve; });
+      };
+      const abandoned = withRealtimeCache("shared-cancellation", 60, fetcher, { signal: first.signal });
+      const sibling = withRealtimeCache("shared-cancellation", 60, fetcher);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      first.abort();
+      await expect(abandoned).rejects.toMatchObject({ name: "AbortError" });
+      expect(upstream?.aborted).toBe(false);
+      finish("shared result");
+      expect((await sibling).value).toBe("shared result");
+      expect(calls).toBe(1);
+      expect(writes).toBe(1);
+
+      const only = new AbortController();
+      const cancelled = withRealtimeCache("all-cancelled", 60, fetcher, { signal: only.signal });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      only.abort();
+      await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+      expect(upstream?.aborted).toBe(true);
+      finish("discarded");
+      expect((await withRealtimeCache("all-cancelled", 60, async () => "new result")).value).toBe("new result");
+      expect(writes).toBe(2);
+    } finally {
+      setRealtimeCacheRedisForTests(null);
+    }
+  });
+
   it("validates Open-Meteo coordinates, returns cached forecast, and enforces licensing gate", async () => {
     await expect(
       getOpenMeteoWeather({ latitude: 95, longitude: 0 }, { userId: "u1", requestId: "r1" })
     ).rejects.toBeInstanceOf(RealtimeProviderError);
 
-    await expect(
-      getOpenMeteoWeather({ latitude: 28.6, longitude: 77.2 }, { userId: "u1", requestId: "r2" })
-    ).rejects.toThrow();
+    // Provider failure with no cached fallback must reject (not resolve).
+    // Use an empty cache + failing transport so this does not depend on
+    // shared Redis state or network reachability.
+    setRealtimeCacheRedisForTests({
+      get: async () => null,
+      set: async () => "OK",
+      del: async () => 1,
+    } as never);
+    // Stub provider-policy Redis too, so the guard does not depend on
+    // distributed infrastructure; concurrency + circuit breaker read as empty.
+    setProviderPolicyRedisForTests({
+      eval: async () => 1,
+      zrem: async () => 1,
+      get: async () => null,
+      set: async () => "OK",
+      del: async () => 1,
+      incr: async () => 1,
+      pexpire: async () => 1,
+    } as never);
+    setRealtimeJsonTransportForTests(async () => {
+      throw new Error("network unavailable");
+    });
+    // Stub the external-usage ledger so no real database is needed.
+    const origUpsert = prisma.externalApiUsage.upsert;
+    prisma.externalApiUsage.upsert = (async () => ({})) as never;
+    try {
+      await expect(
+        getOpenMeteoWeather({ latitude: 28.6, longitude: 77.2 }, { userId: "u1", requestId: "r2" })
+      ).rejects.toThrow();
+    } finally {
+      setRealtimeJsonTransportForTests(null);
+      setProviderPolicyRedisForTests(null);
+      prisma.externalApiUsage.upsert = origUpsert;
+    }
 
     // Cached hit returns normalized forecast with freshness: "cached"
     const key = buildRealtimeCacheKey("open-meteo", "forecast", "public", {

@@ -154,6 +154,9 @@ export function OlaMapsWebSdkComponent({
 
     let cancelled = false;
     let instance: OlaMapsWeb.Map | null = null;
+    let fallbackPoll: ReturnType<typeof setInterval> | null = null;
+    let overlayRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let resizeObserver: ResizeObserver | null = null;
 
     async function initMap() {
       try {
@@ -176,18 +179,90 @@ export function OlaMapsWebSdkComponent({
         mapRef.current = map;
         olaMapsRef.current = olaMaps;
 
+        requestAnimationFrame(() => {
+          if (!cancelled) {
+            (map as unknown as { resize?: () => void }).resize?.();
+          }
+        });
+        if (typeof ResizeObserver !== "undefined" && containerRef.current) {
+          resizeObserver = new ResizeObserver(() => {
+            if (!cancelled) {
+              (map as unknown as { resize?: () => void }).resize?.();
+            }
+          });
+          resizeObserver.observe(containerRef.current);
+        }
+
+        let overlaysAttached = false;
+        let overlayAttempts = 0;
         const attachOverlays = () => {
-          if (cancelled) return;
-          map.setCenter(viewDataRef.current.center);
-          map.setZoom(viewDataRef.current.zoom);
-          updateMapOverlays(map, olaMaps, markerRefs.current, viewDataRef.current);
-          setStatus("ready");
+          if (cancelled || overlaysAttached) return;
+          // Adding a source or layer before the style finishes loading throws.
+          // Keep the loading state and let the load/idle/poll path retry; a
+          // failed draw must not permanently wedge the map.
+          if (typeof map.isStyleLoaded === "function" && !map.isStyleLoaded()) return;
+          overlayAttempts += 1;
+          try {
+            map.setCenter(viewDataRef.current.center);
+            map.setZoom(viewDataRef.current.zoom);
+            updateMapOverlays(map, olaMaps, markerRefs.current, viewDataRef.current);
+            overlaysAttached = true;
+            if (fallbackPoll) {
+              clearInterval(fallbackPoll);
+              fallbackPoll = null;
+            }
+            if (overlayRetryTimer) {
+              clearTimeout(overlayRetryTimer);
+              overlayRetryTimer = null;
+            }
+            setStatus("ready");
+          } catch (err) {
+            if (!cancelled && overlayAttempts < 8) {
+              overlayRetryTimer = setTimeout(attachOverlays, Math.min(2_000, 250 * overlayAttempts));
+              return;
+            }
+            setStatus("error");
+            setErrorMessage(
+              err instanceof Error ? err.message : "Failed to draw Ola Maps overlays."
+            );
+          }
         };
 
         if (map.loaded()) {
           attachOverlays();
         } else {
           map.once("load", attachOverlays);
+          // Some Ola/MapLibre builds never emit `load` after `init()` has
+          // already resolved, leaving the overlay stuck even though tiles are
+          // visible. `idle` is emitted after the first rendered frame.
+          map.once("idle", attachOverlays);
+          // Poll instead of using a single timeout: the SDK can create its
+          // canvas after init() resolves, and this build does not reliably
+          // emit either `load` or `idle`.
+          let attempts = 0;
+          fallbackPoll = setInterval(() => {
+            if (cancelled || overlaysAttached) {
+              if (fallbackPoll) {
+                clearInterval(fallbackPoll);
+                fallbackPoll = null;
+              }
+              return;
+            }
+            if (attempts++ >= 40) {
+              if (fallbackPoll) {
+                clearInterval(fallbackPoll);
+                fallbackPoll = null;
+              }
+              if (!overlaysAttached) {
+                setStatus("error");
+                setErrorMessage("Ola Maps did not finish loading its map style.");
+              }
+              return;
+            }
+            if (containerRef.current?.querySelector("canvas")) {
+              attachOverlays();
+            }
+          }, 500);
         }
       } catch (err) {
         if (!cancelled) {
@@ -201,6 +276,9 @@ export function OlaMapsWebSdkComponent({
 
     return () => {
       cancelled = true;
+      resizeObserver?.disconnect();
+      if (fallbackPoll) clearInterval(fallbackPoll);
+      if (overlayRetryTimer) clearTimeout(overlayRetryTimer);
       for (const marker of markerRefs.current) marker.remove();
       markerRefs.current = [];
       instance?.remove();

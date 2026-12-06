@@ -93,14 +93,6 @@ export async function searchWithTavily(
   ctx: RealtimeProviderRequest
 ): Promise<NormalizedRealtimeResult<NormalizedSearchData>> {
   const apiKey = process.env.TAVILY_API_KEY?.trim();
-  if (!apiKey) {
-    throw new RealtimeProviderError(
-      "AUTH_CONFIG_ERROR",
-      "tavily",
-      "TAVILY_API_KEY is not configured",
-      { transient: false }
-    );
-  }
 
   const query = typeof input.query === "string" ? input.query.trim().slice(0, 300) : "";
   if (!query) {
@@ -124,15 +116,13 @@ export async function searchWithTavily(
   const { value, cacheHit, cachedAt } = await withRealtimeCache<NormalizedSearchData>(
     cacheKey,
     TAVILY_CACHE_TTL_SECONDS,
-    async () => {
+    async (signal) => {
       const raw = await executeGuardedProviderPostJson<TavilyApiResponse>({
         policy: PROVIDER_POLICIES.tavily,
         operation: "search",
         url: `https://${TAVILY_HOST}/search`,
         allowedHostnames: [TAVILY_HOST],
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-        },
+        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
         body: {
           query,
           search_depth: searchDepth,
@@ -141,7 +131,7 @@ export async function searchWithTavily(
         },
         costStatus: "ESTIMATED",
         costUsd: estimatedCostUsd,
-        ctx,
+        ctx: { ...ctx, signal },
       });
 
       if (!raw || !Array.isArray(raw.results)) {
@@ -155,7 +145,8 @@ export async function searchWithTavily(
       const results = deduplicateAndFilterSearchResults(raw.results, maxResults);
 
       return { query, results };
-    }
+    },
+    { signal: ctx.signal, providerId: "tavily" }
   );
 
   return {

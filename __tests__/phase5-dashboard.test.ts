@@ -7,7 +7,7 @@ describe("Phase 5: User Dashboard & Personalization", () => {
       firstName: "  Yash  ",
       lastName: "Kumar",
       bio: "Building ChaiGPT",
-      defaultModel: "google/gemini-2.5-flash",
+      defaultModel: "openai/gpt-4o-mini",
       themePreference: "dark",
     });
 
@@ -16,7 +16,7 @@ describe("Phase 5: User Dashboard & Personalization", () => {
       firstName: "Yash",
       lastName: "Kumar",
       bio: "Building ChaiGPT",
-      defaultModel: "google/gemini-2.5-flash",
+      defaultModel: "openai/gpt-4o-mini",
       themePreference: "dark",
     });
   });
